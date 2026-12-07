@@ -29,7 +29,7 @@ Seeded demo accounts (password `Vandhan@123`):
 | Dealer | dealer@vandhan.test | 9000000006 |
 
 ## Online payment demo
-Checkout creates the order and opens the demo payment sheet straight away, so the flow reads as: cart, checkout, pay, confirmed. Retail buyers and approved dealers can also choose cash on delivery (COD); COD orders are assigned to a delivery partner immediately and become paid only after the partner confirms cash collection. The sheet shows the order number and the amount. It has three outcomes: pay (success), a simulated decline (the customer can then try again with a fresh payment), or close. Nothing is charged and no card, UPI PIN or bank details are collected. Online orders are marked paid only after the server verifies the gateway signature. Live payments need a real gateway account (see *Not included*).
+Checkout creates the order and opens the demo payment sheet straight away, so the flow reads as: cart, checkout, pay, confirmed. Retail buyers and approved dealers can also choose cash on delivery (COD); COD orders become confirmed immediately and become paid only after the partner confirms cash collection at completion. Once a seller marks an order ready, approved delivery partners can see it and the first partner to accept claims the assignment. The sheet shows the order number and the amount. It has three outcomes: pay (success), a simulated decline (the customer can then try again with a fresh payment), or close. Nothing is charged and no card, UPI PIN or bank details are collected. Online orders are marked paid only after the server verifies the gateway signature. Live payments need a real gateway account (see *Not included*).
 
 ## Languages
 English (default), Telugu (తెలుగు) and Hindi (हिन्दी). Users choose one in the header; the choice is saved to their account and used for their notifications.
@@ -46,7 +46,7 @@ English (default), Telugu (తెలుగు) and Hindi (हिन्दी). U
 | Customer | Addresses, cart, retail checkout, pay, track, cancel, review after delivery, support requests |
 | Seller | Application + approval, listings with photos, retail/wholesale price, MOQ, stock, orders, credit-term decisions |
 | Dealer | Application + approval, wholesale browse, bulk orders (online, COD or credit terms), receive stock, resale listings linked to source order, customer orders |
-| Delivery Partner | Admin approval, automatically assigned jobs: accept/decline, pickup, GPS/ETA sharing, delivered (code or proof photo; COD cash confirmation), failed |
+| Delivery Partner | Admin approval, available jobs claimed by acceptance, pickup, GPS/ETA sharing, delivery completion (code or proof photo; COD cash confirmation), failed |
 | Admin | Approve/reject accounts; product oversight is limited to pausing listings and recording evidence-based verification, plus users, orders, assignment, refunds, tickets and dashboard |
 | System Admin | Admin accounts, platform settings, audit log |
 
@@ -61,7 +61,7 @@ Listing: newly created listings are published automatically as active (or out_of
 - Unapproved seller/dealer blocked, suspension blocks everything: `test_unapproved_seller_and_dealer_blocked`, `test_suspension_blocks_operations_and_pauses_listings`
 - Admin decisions and order/payment changes audited: `test_refund_and_audit_trail`
 - Payment never trusted from the browser (HMAC webhook, amount check, idempotent): `test_payment_is_server_verified_and_idempotent`
-- Paid and COD orders are automatically assigned; GPS/ETA is limited to the buyer and assigned partner: `test_retail_cod_auto_assignment_tracking_and_cash_settlement`, `test_wholesale_cod_requires_partner_cash_confirmation`
+- Paid and COD orders are offered after seller preparation; a partner is assigned only after acceptance. GPS/ETA is limited to the buyer and assigned partner: `test_retail_cod_offer_acceptance_tracking_and_cash_settlement`, `test_wholesale_cod_requires_partner_cash_confirmation`
 - Cancelled COD orders release reserved stock and never appear as paid: `test_cancelled_retail_cod_releases_stock_and_payment_state`
 
 ## Design decisions worth knowing
@@ -128,7 +128,7 @@ Decisions worth knowing:
 | Credit terms: explicit limit, due date, outstanding balance | Built. Admin sets a dealer's limit; seller sets the credit period on accept (1 to 90 days) and marks payment received; the dealer sees the balance on *Credit account*; overdue orders are counted |
 | Partial receipt and short-delivery dispute | Built |
 | Delivery: attempts (counted), retries, proof or code, failed delivery | Built |
-| Auto-assignment, buyer GPS tracking and partner-estimated ETA | Built. Active partners are load-balanced at payment success or COD placement; tracking is shared only with the order's buyer and requires partner consent |
+| Delivery offer/acceptance, buyer GPS tracking and partner-estimated ETA | Built. Ready orders are available to active partners (or offered to a selected partner); the order is assigned only after acceptance. Tracking is shared only with the order's buyer and requires partner consent |
 | COD for retail and wholesale | Built. Cash is confirmed by the delivery partner at completion; COD orders are counted in paid-volume reports only after collection |
 | Return to seller after failed delivery | Built. Stock is restored and any payment goes to refund |
 | Notifications (in-app, email queued) | Built in-app with editable message templates. Email/SMS sending needs a provider |
@@ -177,7 +177,7 @@ Collection and endpoint names differ from the proposed contract. The mapping:
 ## Browser and unit tests
 - Backend: `cd backend && python -m pytest` (44 tests).
 - Frontend unit: `cd frontend && npm test` (translation coverage and fallback).
-- Browser end-to-end test: `e2e/serve_seeded.py` (API on :5000 with seeded in-memory data) and `npm run dev` in `frontend/`, then `python e2e/browser_smoke.py` with Playwright Chromium. It checks customer/dealer product feeds, auto-assignment, seller preparation, partner GPS/ETA sharing and OTP delivery, plus every sidebar item, dealer credit, system-admin tabs, notifications and Hindi/Telugu navigation.
+- Browser end-to-end test: `e2e/serve_seeded.py` (API on :5000 with seeded in-memory data) and `npm run dev` in `frontend/`, then `python e2e/browser_smoke.py` with Playwright Chromium. It checks customer/dealer product feeds, delivery offers after seller preparation and partner acceptance, GPS/ETA sharing and OTP delivery, plus every sidebar item, dealer credit, system-admin tabs, notifications and Hindi/Telugu navigation.
 
 ## Verification status of this update
 - Every backend and frontend file compiles, and the front end bundles with esbuild (all local imports resolve).

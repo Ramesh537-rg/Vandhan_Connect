@@ -115,32 +115,57 @@ def test_unpaid_orders_expire_and_restore_stock(w):
 
 def test_full_retail_delivery_review(w):
     st, _ = w.vendor("seller"); pid = w.listing(st)
-    c, a = w.customer(); dp, _ = w.partner()
+    c, a = w.customer(); dp, dpid = w.partner()
     _, r = buy(w, c, a, pid, 2)
     oid = r["orders"][0]["id"]
     assert w.pay(c, r["payment"]["ref"])[0] == 200
-    # Seller and assigned partner receive shipping after payment; the partner cannot act before readiness.
+    # Partners only see ready orders and cannot claim one before seller preparation.
     assert "shipping" in w.api.get(f"/api/orders/{oid}", tok=st)[1]
-    assert w.api.get(f"/api/orders/{oid}", tok=dp)[1]["delivery"]["status"] == "assigned"
-    assert any(o["id"] == oid for o in w.api.get("/api/delivery/jobs?scope=active", tok=dp)[1]["items"])
+    assert w.api.get(f"/api/orders/{oid}", tok=c)[1]["delivery"]["status"] == "unassigned"
+    assert not any(o["id"] == oid for o in w.api.get("/api/delivery/jobs?scope=active", tok=dp)[1]["items"])
     assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": "ready_for_pickup"}, tok=st)[0] == 409  # must prepare first
     assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": "preparing"}, tok=st)[0] == 200
     assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": "ready_for_pickup"}, tok=st)[0] == 200
+    available = next(o for o in w.api.get("/api/delivery/jobs?scope=active", tok=dp)[1]["items"] if o["id"] == oid)
+    assert "name" not in available["shipping"] and "line1" not in available["shipping"]
+    dp2, _ = w.partner()
     upd = lambda **k: w.api.post(f"/api/delivery/jobs/{oid}/update", k, tok=dp)
-    assert upd(action="pickup")[0] == 409
-    assert upd(action="accept")[0] == 200 and upd(action="pickup")[0] == 200
+    assert upd(action="pickup")[0] == 404
+    code, accepted = upd(action="accept")
+    assert code == 200 and accepted["delivery"]["partner_id"] == dpid
+    assert accepted["shipping"]["name"] == "Ravi"
+    assert w.api.get(f"/api/orders/{oid}", tok=c)[1]["delivery"]["partner_id"] == dpid
+    assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "accept"}, tok=dp2)[0] == 404
+    assert upd(action="pickup")[0] == 200
+    assert upd(action="deliver", otp="xxxx")[0] == 409  # completion requires the partner to mark in transit
+    assert upd(action="in_transit")[0] == 200
     otp = w.api.get(f"/api/orders/{oid}", tok=c)[1]["delivery_otp"]
     assert upd(action="deliver", otp="xxxx")[0] == 422
     assert upd(action="deliver", otp=otp)[0] == 200
     # another partner cannot touch it
-    dp2, _ = w.partner()
     assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "accept"}, tok=dp2)[0] == 404
     assert w.api.post(f"/api/products/{pid}/reviews", {"order_id": oid, "rating": 5, "comment": "great"}, tok=c)[0] == 201
     assert w.api.post(f"/api/products/{pid}/reviews", {"order_id": oid, "rating": 5}, tok=c)[0] == 409
     assert w.api.get(f"/api/products/{pid}", tok=c)[1]["rating"] == 5
 
 
-def test_retail_cod_auto_assignment_tracking_and_cash_settlement(w):
+def test_delivery_partner_application_appears_in_admin_review(w):
+    _, partner_id = w.reg("delivery_partner")
+    _, legacy_id = w.reg("delivery_partner")
+    w.app.extensions["db"].applications.delete_one({"_id": legacy_id})
+    dashboard = w.api.get("/api/admin/dashboard", tok=w.admin)[1]
+    apps = w.api.get("/api/admin/applications?status=submitted", tok=w.admin)[1]
+    assert dashboard["pending_applications"] == 2
+    application = next(a for a in apps["items"] if a["id"] == partner_id)
+    assert application["role"] == "delivery_partner"
+    assert next(a for a in apps["items"] if a["id"] == legacy_id)["legacy"] is True
+    code, approved = w.api.post(f"/api/admin/applications/{partner_id}/approve", {}, tok=w.admin)
+    assert code == 200 and approved["status"] == "approved"
+    code, legacy = w.api.post(f"/api/admin/users/{legacy_id}/approve", tok=w.admin)
+    assert code == 200 and legacy["status"] == "active"
+
+
+def test_retail_cod_offer_acceptance_tracking_and_cash_settlement(w):
     st, _ = w.vendor("seller"); pid = w.listing(st)
     c, a = w.customer(); dp, _ = w.partner()
     s, r = buy(w, c, a, pid, 2, "cash_on_delivery")
@@ -148,11 +173,12 @@ def test_retail_cod_auto_assignment_tracking_and_cash_settlement(w):
     oid = r["orders"][0]["id"]
     placed = w.api.get(f"/api/orders/{oid}", tok=c)[1]
     assert placed["status"] == "confirmed" and placed["payment"]["status"] == "cod_pending"
-    assert placed["delivery"]["status"] == "assigned"
+    assert placed["delivery"]["status"] == "unassigned"
     assert w.api.get("/api/admin/reports", tok=w.admin)[1]["payments"]["by_status"]["cod_pending"] == 1
-    assert any(o["id"] == oid for o in w.api.get("/api/delivery/jobs?scope=active", tok=dp)[1]["items"])
+    assert not any(o["id"] == oid for o in w.api.get("/api/delivery/jobs?scope=active", tok=dp)[1]["items"])
     for status in ("preparing", "ready_for_pickup"):
         assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": status}, tok=st)[0] == 200
+    assert any(o["id"] == oid for o in w.api.get("/api/delivery/jobs?scope=active", tok=dp)[1]["items"])
     update = lambda body: w.api.post(f"/api/delivery/jobs/{oid}/update", body, tok=dp)
     assert update({"action": "accept"})[0] == 200
     assert update({"action": "pickup"})[0] == 200
@@ -168,6 +194,7 @@ def test_retail_cod_auto_assignment_tracking_and_cash_settlement(w):
     other, _ = w.customer()
     assert w.api.get(f"/api/orders/{oid}", tok=other)[0] == 404
     otp = buyer_view["delivery_otp"]
+    assert update({"action": "in_transit"})[0] == 200
     assert update({"action": "deliver", "otp": otp})[0] == 422
     delivered = update({"action": "deliver", "otp": otp, "cash_collected": True})
     assert delivered[0] == 200 and delivered[1]["payment"]["status"] == "paid"
@@ -186,12 +213,13 @@ def test_wholesale_cod_requires_partner_cash_confirmation(w):
     oid = result["order"]["id"]
     placed = w.api.get(f"/api/orders/{oid}", tok=dt)[1]
     assert placed["status"] == "confirmed" and placed["payment"]["status"] == "cod_pending"
-    assert placed["delivery"]["status"] == "assigned"
+    assert placed["delivery"]["status"] == "unassigned"
     for state in ("preparing", "ready_for_pickup"):
         assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": state}, tok=st)[0] == 200
     update = lambda body: w.api.post(f"/api/delivery/jobs/{oid}/update", body, tok=dp)
     assert update({"action": "accept"})[0] == 200
     assert update({"action": "pickup"})[0] == 200
+    assert update({"action": "in_transit"})[0] == 200
     proof = w.photo(dp)
     assert update({"action": "deliver", "proof_url": proof})[0] == 422
     delivered = update({"action": "deliver", "proof_url": proof, "cash_collected": True})
@@ -220,8 +248,9 @@ def test_wholesale_moq_stock_inventory_and_resale_limits(w):
     oid = r["order"]["id"]
     assert w.pay(dt, r["payment"]["ref"])[0] == 200
     for st_ in ("preparing", "ready_for_pickup"): assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": st_}, tok=st)[0] == 200
-    assert w.api.get(f"/api/orders/{oid}", tok=dp)[1]["delivery"]["status"] == "assigned"
+    assert w.api.get(f"/api/orders/{oid}", tok=dt)[1]["delivery"]["status"] == "unassigned"
     for a in ("accept", "pickup"): assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": a}, tok=dp)[0] == 200
+    assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "in_transit"}, tok=dp)[0] == 200
     assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "deliver"}, tok=dp)[0] == 422  # wholesale needs proof photo
     assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "deliver", "proof_url": w.photo(dp)}, tok=dp)[0] == 200
     # no resale before receiving
@@ -339,15 +368,13 @@ def upload(w, tok, data, name="a.png"):
 
 
 def fulfil(w, oid, vtok, buyer, dp, dpid, retail=True):
-    """Seller prepares -> auto-assigned partner delivers (code for retail, proof photo for wholesale)."""
+    """Seller prepares -> a partner accepts the order and delivers with code/proof."""
     api = w.api
     for st_ in ("preparing", "ready_for_pickup"): assert api.post(f"/api/vendor/orders/{oid}/status", {"status": st_}, tok=vtok)[0] == 200
     order = api.get(f"/api/orders/{oid}", tok=buyer)[1]
     if not order["delivery"]["partner_id"]:
         assert api.post(f"/api/admin/orders/{oid}/assign", {"partner_id": dpid}, tok=w.admin)[0] == 200
-    else:
-        assert order["delivery"]["partner_id"] == dpid
-    for a in ("accept", "pickup"): assert api.post(f"/api/delivery/jobs/{oid}/update", {"action": a}, tok=dp)[0] == 200
+    for a in ("accept", "pickup", "in_transit"): assert api.post(f"/api/delivery/jobs/{oid}/update", {"action": a}, tok=dp)[0] == 200
     body = {"action": "deliver", **({"otp": api.get(f"/api/orders/{oid}", tok=buyer)[1]["delivery_otp"]} if retail else {"proof_url": w.photo(dp)})}
     assert api.post(f"/api/delivery/jobs/{oid}/update", body, tok=dp)[0] == 200
 
@@ -720,8 +747,8 @@ def test_failed_attempts_return_to_seller_and_restore_stock(w):
     _, r = buy(w, c, a, pid, 2); oid = r["orders"][0]["id"]
     assert w.pay(c, r["payment"]["ref"])[0] == 200
     for s_ in ("preparing", "ready_for_pickup"): assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": s_}, tok=st)[0] == 200
-    assert w.api.get(f"/api/orders/{oid}", tok=dp)[1]["delivery"]["status"] == "assigned"
-    for x in ("accept", "pickup"): assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": x}, tok=dp)[0] == 200
+    assert w.api.get(f"/api/orders/{oid}", tok=c)[1]["delivery"]["status"] == "unassigned"
+    for x in ("accept", "pickup", "in_transit"): assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": x}, tok=dp)[0] == 200
     code, o = w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "attempt", "reason": "Gate locked"}, tok=dp)
     assert code == 200 and o["delivery"]["status"] == "attempted"
     o = w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "attempt"}, tok=dp)[1]

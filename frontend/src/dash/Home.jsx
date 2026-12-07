@@ -195,13 +195,13 @@ function DeliveryHome() {
       <Hero
         eyebrow="Delivery partner"
         title={`${t('Hello')}, ${firstName(user)}`}
-        text="Accept jobs, pick up from sellers, and confirm each drop with the customer's code."
+        text="Accept an available job to claim it, pick up from the seller, then confirm delivery with the customer's code."
         actions={<Link className="btn honey" to="/deliver">{t('Open deliveries')}</Link>}
       />
       {user.approved ? (
         <DeliveryStats />
       ) : (
-        <Notice title="Waiting for activation" text="An admin will activate your account after review. Assigned deliveries show up here after that." />
+        <Notice title="Waiting for activation" text="An admin will review your delivery partner application. Available jobs show up here after approval." />
       )}
     </>
   )
@@ -229,14 +229,14 @@ function DeliveryStats() {
           <>
             <StatRow
               cards={[
-                { label: 'New assignments', value: count(active.items, (o) => o.delivery.status === 'assigned'), hint: 'Waiting for your accept', icon: Truck, tone: 'warn', hero: true, to: '/deliver' },
+                { label: 'Available jobs', value: count(active.items, (o) => ['unassigned', 'offered', 'assigned'].includes(o.delivery.status)), hint: 'Accept to claim a job', icon: Truck, tone: 'warn', hero: true, to: '/deliver' },
                 { label: 'On route', value: count(active.items, (o) => ['accepted', 'picked_up', 'in_transit'].includes(o.delivery.status)), hint: 'Picked up or in transit', icon: Activity, to: '/deliver' },
                 { label: 'Completed', value: history.total, hint: 'Delivered or closed', icon: CheckCircle2, tone: 'ok', to: '/deliver' },
                 { label: 'Failed', value: count(history.items, (o) => o.status === 'delivery_failed'), hint: 'Recent, needs follow-up', icon: Ban, tone: 'bad', to: '/deliver' },
               ]}
             />
             <div className="dash-grid two">
-              <Panel title="Your active jobs" action={<Link className="btn sm ghost" to="/deliver">{t('Open')}</Link>}>
+              <Panel title="Available jobs & active deliveries" action={<Link className="btn sm ghost" to="/deliver">{t('Open')}</Link>}>
                 {active.items.length ? (
                   <ul className="dash-list">
                     {active.items.slice(0, 6).map((o) => (
@@ -253,7 +253,7 @@ function DeliveryStats() {
                     ))}
                   </ul>
                 ) : (
-                  <p className="muted">{t('No deliveries assigned right now.')}</p>
+                  <p className="muted">{t('No available jobs or active deliveries right now.')}</p>
                 )}
               </Panel>
               <Panel title="Completed this week"><Bars data={lastDays(delivered, 'updated_at')} /></Panel>

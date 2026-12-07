@@ -111,15 +111,14 @@ with sync_playwright() as pw:
     check(f"payment confirms order {order_no}")
     oid = next(o["id"] for o in requests.get(f"{API}/orders", headers=H(cust_tok)).json()["items"] if o["order_no"] == order_no)
 
-    # ---- 3. auto-assigned partner sees the order as soon as payment succeeds
+    # ---- 3. an order is not offered until the seller marks it ready
     dp_page = new_page(browser, geolocate=True)
     ui_login(dp_page, "9000000003")
     check("delivery partner logs in with mobile number")
     dp_page.goto(f"{APP}/deliver")
     job = dp_page.locator(".card", has_text=order_no).first
-    expect(job).to_be_visible(timeout=10000)
-    expect(job.get_by_text("Waiting for seller to prepare this order.")).to_be_visible()
-    check("payment success automatically assigns the order to a delivery partner")
+    expect(job).to_have_count(0)
+    check("paid order is not offered to delivery partners before seller preparation")
 
     # ---- 4. seller prepares the order and marks it ready
     seller_tok = api_login("seller@vandhan.test")
@@ -131,11 +130,11 @@ with sync_playwright() as pw:
     row.get_by_role("button", name="Start preparing").click()
     expect(sp.get_by_text("Marked preparing.")).to_be_visible(timeout=10000)
     sp.locator(".card", has_text=order_no).first.get_by_role("button", name="Ready for pickup").click()
-    expect(sp.get_by_text("Ready for pickup. The assigned delivery partner can now accept it.").first).to_be_visible(timeout=10000)
+    expect(sp.get_by_text("Ready for pickup. Delivery partners can now accept it.").first).to_be_visible(timeout=10000)
     check("seller marks the order preparing and ready for pickup")
     sweep_sidebar(sp, "seller")
 
-    # ---- 5. assigned partner accepts, shares GPS/ETA, then completes delivery
+    # ---- 5. available partner accepts the order, shares GPS/ETA, then completes delivery
     dp_page.reload()
     job = dp_page.locator(".card", has_text=order_no).first
     expect(job.get_by_role("button", name="Accept delivery")).to_be_visible(timeout=10000)
@@ -153,12 +152,12 @@ with sync_playwright() as pw:
     otp = requests.get(f"{API}/orders/{oid}", headers=H(cust_tok)).json()["delivery_otp"]
     check("customer's delivery code is shown to the customer while in transit", bool(otp))
     job.get_by_label("Customer's delivery code").fill(otp)
-    job.get_by_role("button", name="Mark delivered").click()
-    expect(dp_page.get_by_text("Delivered.").first).to_be_visible(timeout=10000)
+    job.get_by_role("button", name="Mark delivery complete").click()
+    expect(dp_page.get_by_text("Delivery completed.").first).to_be_visible(timeout=10000)
     check("delivery partner completes delivery with the code")
     sweep_sidebar(dp_page, "delivery partner")
 
-    # ---- 6. admin screens still render after automatic assignment
+    # ---- 6. admin screens still render after partner acceptance
     admin_tok = api_login("admin@vandhan.test")
     ap = new_page(browser, admin_tok)
     ap.goto(f"{APP}/admin")
@@ -180,7 +179,8 @@ with sync_playwright() as pw:
     cod_oid = page.url.rsplit("/", 1)[-1]
     cod_order = requests.get(f"{API}/orders/{cod_oid}", headers=H(cust_tok)).json()
     expect(page.get_by_text("Pay the delivery partner in cash when your order arrives.")).to_be_visible()
-    check("retail COD checkout creates an unpaid, automatically assigned order")
+    check("retail COD checkout creates an unpaid, unassigned order",
+          cod_order["delivery"]["status"] == "unassigned")
 
     sp.goto(f"{APP}/sell")
     sp.get_by_role("tab", name="Orders", exact=True).click()
@@ -188,7 +188,7 @@ with sync_playwright() as pw:
     cod_row.get_by_role("button", name="Start preparing").click()
     expect(sp.get_by_text("Marked preparing.")).to_be_visible(timeout=10000)
     sp.locator(".card", has_text=cod_order["order_no"]).first.get_by_role("button", name="Ready for pickup").click()
-    expect(sp.get_by_text("Ready for pickup. The assigned delivery partner can now accept it.").first).to_be_visible(timeout=10000)
+    expect(sp.get_by_text("Ready for pickup. Delivery partners can now accept it.").first).to_be_visible(timeout=10000)
     dp_page.goto(f"{APP}/deliver")
     cod_job = dp_page.locator(".card", has_text=cod_order["order_no"]).first
     expect(cod_job).to_be_visible(timeout=10000)
@@ -199,8 +199,8 @@ with sync_playwright() as pw:
     cod_job = dp_page.locator(".card", has_text=cod_order["order_no"]).first
     cod_job.get_by_label("Customer's delivery code").fill(cod_otp)
     cod_job.get_by_label("I confirm that I collected the cash payment.").check()
-    cod_job.get_by_role("button", name="Mark delivered").click()
-    expect(dp_page.get_by_text("Delivered.").first).to_be_visible(timeout=10000)
+    cod_job.get_by_role("button", name="Mark delivery complete").click()
+    expect(dp_page.get_by_text("Delivery completed.").first).to_be_visible(timeout=10000)
     check("retail COD becomes paid only after the partner confirms cash collection",
           requests.get(f"{API}/orders/{cod_oid}", headers=H(cust_tok)).json()["payment"]["status"] == "paid")
 
@@ -226,8 +226,8 @@ with sync_playwright() as pw:
     dl.wait_for_url("**/orders/*", timeout=10000)
     wholesale_cod_id = dl.url.rsplit("/", 1)[-1]
     wholesale_cod = requests.get(f"{API}/orders/{wholesale_cod_id}", headers=H(dealer_tok)).json()
-    check("wholesale checkout supports COD and auto-assigns the order",
-          wholesale_cod["payment"]["status"] == "cod_pending" and wholesale_cod["delivery"]["status"] == "assigned")
+    check("wholesale checkout supports COD without assigning before partner acceptance",
+          wholesale_cod["payment"]["status"] == "cod_pending" and wholesale_cod["delivery"]["status"] == "unassigned")
 
     # ---- 10. system admin: admin accounts, platform settings, audit log
     sys_tok = api_login("sysadmin@vandhan.test")

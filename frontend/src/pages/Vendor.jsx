@@ -177,7 +177,7 @@ function VendorOrders() {
         {o.payment?.status === 'on_credit' && <button className="btn sm" onClick={() => go(o.id, 'credit-paid', {}, 'Recorded as received.')}>Mark credit payment received</button>}
         {o.payment?.due_date && <span className="small muted">Due {when(o.payment.due_date)}</span>}
         {o.status === 'confirmed' && <button className="btn sm" onClick={() => go(o.id, 'status', { status: 'preparing' }, 'Marked preparing.')}>Start preparing</button>}
-        {o.status === 'preparing' && <button className="btn sm" onClick={() => go(o.id, 'status', { status: 'ready_for_pickup' }, 'Ready for pickup. The assigned delivery partner can now accept it.')}>Ready for pickup</button>}
+        {o.status === 'preparing' && <button className="btn sm" onClick={() => go(o.id, 'status', { status: 'ready_for_pickup' }, 'Ready for pickup. Delivery partners can now accept it.')}>Ready for pickup</button>}
         {['confirmed', 'preparing'].includes(o.status) && <button className="btn sm danger" onClick={() => { const r = prompt('Reason for cancelling:'); r && go(o.id, 'cancel', { reason: r }, 'Order cancelled.') }}>Cancel</button>}
         {o.status === 'ready_for_pickup' && <span className="small muted">Delivery: {o.delivery.status}</span>}</div></div>)}<Pager data={d} page={page} setPage={setPage} /></>}</Async></div>
 }

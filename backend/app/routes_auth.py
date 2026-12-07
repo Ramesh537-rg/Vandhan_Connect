@@ -9,7 +9,7 @@ bp = Blueprint("auth", __name__, url_prefix="/api")
 
 def public_user(u):
     r = out(u, drop=("password_hash", "token_version", "failed_logins", "locked_until"))
-    if u["role"] in ("seller", "dealer"):
+    if u["role"] in ("seller", "dealer", "delivery_partner"):
         a = db().applications.find_one({"_id": u["_id"]})
         r["application_status"] = a["status"] if a else None
     r["approved"] = is_approved(u)
@@ -45,6 +45,9 @@ def register():
         raise ApiError(409, "email_taken", "An account with this email already exists.")
     if role in ("seller", "dealer"):
         db().applications.insert_one({"_id": u["_id"], "user_id": u["_id"], "role": role, "status": "draft",
+                                      "profile": {}, "history": [], "created_at": now(), "updated_at": now()})
+    elif role == "delivery_partner":
+        db().applications.insert_one({"_id": u["_id"], "user_id": u["_id"], "role": role, "status": "submitted",
                                       "profile": {}, "history": [], "created_at": now(), "updated_at": now()})
     audit("user.register", "user", u["_id"], after={"role": role, "status": u["status"]}, actor=u)
     return jsonify({"token": make_token(u), "user": public_user(u)}), 201

@@ -37,7 +37,9 @@ def least_busy_partner():
     if not candidates:
         return None
     active = {"$in": ["confirmed", "preparing", "ready_for_pickup", "in_transit"]}
-    return min(candidates, key=lambda u: db().orders.count_documents({"delivery.partner_id": u["_id"], "status": active}))
+    return min(candidates, key=lambda u: db().orders.count_documents({"status": active, "$or": [
+        {"delivery.partner_id": u["_id"]}, {"delivery.offered_partner_id": u["_id"]},
+    ]}))
 
 
 def set_status(o, new, note=None, extra=None):
@@ -45,13 +47,6 @@ def set_status(o, new, note=None, extra=None):
     ev = {"status": new, "at": now(), "by": g.user["_id"] if getattr(g, "user", None) else "system", "note": note}
     fields = dict(extra or {})
     delivery = dict(fields.get("delivery", o.get("delivery", {})))
-    assigned_partner = None
-    if new == "confirmed" and not delivery.get("partner_id"):
-        assigned_partner = least_busy_partner()
-        if assigned_partner:
-            delivery.update(status="assigned", partner_id=assigned_partner["_id"], assigned_at=now(),
-                            location=None, location_updated_at=None, eta_at=None)
-            fields["delivery"] = delivery
     if new in ("cancelled", "delivered", "delivery_failed", "returned"):
         delivery.update(location=None, location_updated_at=None, eta_at=None)
         fields["delivery"] = delivery
@@ -62,9 +57,6 @@ def set_status(o, new, note=None, extra=None):
     audit(f"order.{new}", "order", o["_id"], before={"status": o["status"]}, after={"status": new}, note=note)
     for who in {o["buyer_id"], o["vendor_id"]}:
         notify(who, "order_status", order_no=o["order_no"], status=new.replace("_", " "), order_id=o["_id"])
-    if assigned_partner:
-        notify(assigned_partner["_id"], "delivery_assigned", order_no=o["order_no"], order_id=o["_id"])
-        audit("delivery.assign", "order", o["_id"], after={"partner_id": assigned_partner["_id"]})
     return db().orders.find_one({"_id": o["_id"]})
 
 
@@ -116,6 +108,9 @@ def order_view(o, u):
     staff = role in STAFF
     buyer, vendor = o["buyer_id"] == uid_, o["vendor_id"] == uid_
     partner = o["delivery"].get("partner_id") == uid_
+    delivery_offer = role == "delivery_partner" and o["status"] == "ready_for_pickup" and (
+        o["delivery"].get("status") == "unassigned" or
+        (o["delivery"].get("status") == "offered" and o["delivery"].get("offered_partner_id") == uid_))
     v = {k: o[k] for k in ("order_no", "type", "items", "subtotal", "delivery_fee", "total", "status", "history", "notes",
                            "created_at", "updated_at", "received", "cancel_reason", "buyer_role", "vendor_role", "currency", "tax", "tax_percent",
                            "moq_applied", "price_tier") if k in o}
@@ -128,7 +123,7 @@ def order_view(o, u):
         if partner_user:
             v["delivery"]["partner_name"] = partner_user.get("name")
     if not (buyer or staff): v["delivery"].pop("proof_url", None) if not partner else None
-    if buyer or vendor or partner or staff:
+    if buyer or vendor or partner or staff or delivery_offer:
         v["payment"] = {"method": o["payment"]["method"], "status": o["payment"]["status"],
                         **{k: o["payment"][k] for k in ("due_date", "credit_days", "paid_at") if k in o["payment"]},
                         **({"ref": o["payment"].get("ref")} if buyer or staff else {})}
@@ -139,14 +134,18 @@ def order_view(o, u):
     live = o["status"] not in ("pending_payment", "cancelled")
     if buyer or staff or ((vendor or partner) and live):
         v["shipping"] = o["shipping"]
+    elif delivery_offer:
+        v["shipping"] = {"district": o["shipping"].get("district"), "state": o["shipping"].get("state")}
     vm = vendor_map([o["vendor_id"], o["buyer_id"]])
     v["vendor"] = {"name": vm.get(o["vendor_id"], {}).get("name"), "district": vm.get(o["vendor_id"], {}).get("district")}
-    if staff or vendor or partner:
+    if staff or vendor or partner or delivery_offer:
         app = db().applications.find_one({"_id": o["vendor_id"]})
         vu = db().users.find_one({"_id": o["vendor_id"]})
-        if staff or vendor or (partner and live):
+        if staff or vendor or ((partner or delivery_offer) and live):
             v["pickup"] = {"name": v["vendor"]["name"], "phone": (app or {}).get("profile", {}).get("contact_phone") or vu["phone"],
                            "address": (app or {}).get("profile", {}).get("address")}
+        elif delivery_offer:
+            v["pickup"] = {"name": v["vendor"]["name"], "district": v["vendor"]["district"]}
     if vendor or staff: v["buyer"] = {"name": vm.get(o["buyer_id"], {}).get("name")}
     return v
 
@@ -576,7 +575,14 @@ DP = dict(roles=("delivery_partner",), approved=True)
 @auth(**DP)
 def jobs():
     done = request.args.get("scope") == "history"
-    q = {"delivery.partner_id": g.user["_id"], "status": {"$in": ["delivered", "delivery_failed"] if done else ["confirmed", "preparing", "ready_for_pickup", "in_transit"]}}
+    if done:
+        q = {"delivery.partner_id": g.user["_id"], "status": {"$in": ["delivered", "delivery_failed"]}}
+    else:
+        q = {"$or": [
+            {"delivery.partner_id": g.user["_id"], "status": {"$in": ["confirmed", "preparing", "ready_for_pickup", "in_transit"]}},
+            {"status": "ready_for_pickup", "delivery.status": "unassigned"},
+            {"status": "ready_for_pickup", "delivery.status": "offered", "delivery.offered_partner_id": g.user["_id"]},
+        ]}
     return jsonify(paged(db().orders, q, [("updated_at", -1)], lambda o: order_view(o, g.user)))
 
 
@@ -620,19 +626,54 @@ def delivery_tracking(oid):
 @bp.post("/delivery/jobs/<oid>/update")
 @auth(**DP)
 def job_update(oid):
-    o = db().orders.find_one({"_id": oid, "delivery.partner_id": g.user["_id"]})  # assigned jobs only
+    o = db().orders.find_one({"_id": oid})
     if not o: raise ApiError(404, "not_found", "Delivery job not found.")
     d, ds, act = body(), o["delivery"]["status"], None
     act = text(d, "action", choices=("accept", "decline", "pickup", "attempt", "in_transit", "deliver", "fail"))
+    available = o["status"] == "ready_for_pickup" and (
+        ds == "unassigned" or (ds == "offered" and o["delivery"].get("offered_partner_id") == g.user["_id"]))
+    if act == "accept":
+        if available:
+            dl = dict(o["delivery"], status="accepted", partner_id=g.user["_id"], assigned_at=now())
+            dl.pop("offered_partner_id", None)
+            match = {"_id": oid, "status": "ready_for_pickup", "delivery.status": ds}
+            if ds == "offered":
+                match["delivery.offered_partner_id"] = g.user["_id"]
+            else:
+                match["delivery.partner_id"] = None
+            result = db().orders.update_one(match, {"$set": {"delivery": dl, "updated_at": now()},
+                "$push": {"history": {"status": o["status"], "at": now(), "by": g.user["_id"], "note": "Delivery accepted"}}})
+            if not result.modified_count:
+                raise ApiError(409, "conflict", "Another delivery partner accepted this order. Refresh to see available jobs.")
+            audit("delivery.accept", "order", oid, after={"partner_id": g.user["_id"]})
+            audit("delivery.assign", "order", oid, after={"partner_id": g.user["_id"]})
+            for who in {o["buyer_id"], o["vendor_id"]}:
+                notify(who, "delivery_update", order_no=o["order_no"], status="accepted", order_id=oid)
+            return jsonify(order_view(db().orders.find_one({"_id": oid}), g.user))
+        if o["delivery"].get("partner_id") != g.user["_id"] or ds != "assigned":
+            raise ApiError(404, "not_found", "Delivery job not found.")
+    elif act == "decline" and ds == "offered" and o["delivery"].get("offered_partner_id") == g.user["_id"]:
+        dl = dict(o["delivery"], status="unassigned")
+        dl.pop("offered_partner_id", None)
+        result = db().orders.update_one({"_id": oid, "delivery.status": "offered",
+                                         "delivery.offered_partner_id": g.user["_id"]},
+                                        {"$set": {"delivery": dl, "updated_at": now()}})
+        if not result.modified_count:
+            raise ApiError(409, "conflict", "This offer just changed. Refresh and try again.")
+        audit("delivery.decline", "order", oid, note=text(d, "reason", required=False, max=200))
+        return jsonify({"declined": True})
+    elif o["delivery"].get("partner_id") != g.user["_id"]:
+        raise ApiError(404, "not_found", "Delivery job not found.")
     flow = {"accept": ("assigned",), "decline": ("assigned", "accepted"), "pickup": ("accepted",),
             "attempt": ("picked_up", "in_transit", "attempted"), "in_transit": ("picked_up", "attempted"),
-            "deliver": ("picked_up", "in_transit", "attempted"), "fail": ("picked_up", "in_transit", "attempted")}
+            "deliver": ("in_transit", "attempted"), "fail": ("picked_up", "in_transit", "attempted")}
     if ds not in flow[act] or o["status"] not in ("ready_for_pickup", "in_transit"):
         raise ApiError(409, "bad_state", f"Cannot {act} a delivery that is {ds}.")
     dl = dict(o["delivery"])
     if act == "accept": dl["status"] = "accepted"; return jsonify(order_view(_save_delivery(o, dl, "Delivery accepted"), g.user))
     if act == "decline":
         dl.update(status="unassigned", partner_id=None)
+        dl.pop("offered_partner_id", None)
         db().orders.update_one({"_id": oid}, {"$set": {"delivery": dl}})
         audit("delivery.decline", "order", oid, note=text(d, "reason", required=False, max=200))
         return jsonify({"declined": True})

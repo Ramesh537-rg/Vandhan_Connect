@@ -90,17 +90,18 @@ export default function DashShell() {
 
         <div className="dash-main">
           <header className="dash-top">
-            <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="dash-top-copy">
               <p className="dash-hello">{user ? `${t('Hello')}, ${firstName(user)}` : t('Welcome')}</p>
             </div>
-            <label className="dash-lang">
-              <span className="sr-only">{t('Language')}</span>
-              <select value={lang} onChange={(e) => changeLang(e.target.value)}>
-                {Object.entries(LANGS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-              </select>
-            </label>
-            {user ? (
-              <>
+            <div className="dash-top-actions">
+              <label className="dash-lang">
+                <span className="sr-only">{t('Language')}</span>
+                <select aria-label={t('Language')} value={lang} onChange={(e) => changeLang(e.target.value)}>
+                  {Object.entries(LANGS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                </select>
+              </label>
+              {user ? (
+                <>
                 <Notifications />
                 <button type="button" className="dash-iconbtn" onClick={signOut} aria-label={t('Logout')} title={t('Logout')}>
                   <LogOut size={19} strokeWidth={1.8} aria-hidden="true" />
@@ -112,13 +113,14 @@ export default function DashShell() {
                     <small>{t(ROLE_LABEL[user.role])}</small>
                   </div>
                 </div>
-              </>
-            ) : (
-              <div className="row">
-                <Link className="btn sm ghost" to="/register">{t('Register')}</Link>
-                <Link className="btn sm" to="/login">{t('Login')}</Link>
-              </div>
-            )}
+                </>
+              ) : (
+                <div className="row">
+                  <Link className="btn sm ghost" to="/register">{t('Register')}</Link>
+                  <Link className="btn sm" to="/login">{t('Login')}</Link>
+                </div>
+              )}
+            </div>
           </header>
 
           {langError && <p className="dash-lang-error" role="status">{langError}</p>}

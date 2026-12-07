@@ -39,8 +39,12 @@ def dashboard():
     by = lambda coll, f: {r["_id"]: r["n"] for r in db()[coll].aggregate([{"$group": {"_id": "$" + f, "n": {"$sum": 1}}}])}
     paid = [p for p in db().payments.find({"status": "paid"})]
     cod_paid = list(db().orders.find({"payment.method": "cash_on_delivery", "payment.status": "paid"}, {"total": 1}))
+    pending_partners = list(db().users.find({"role": "delivery_partner", "status": "pending_verification"}, {"_id": 1}))
+    pending_partner_ids = [u["_id"] for u in pending_partners]
+    partner_apps = count("applications", {"_id": {"$in": pending_partner_ids}, "status": {"$in": ["submitted", "under_review"]}})
+    legacy_pending_partners = len(pending_partners) - partner_apps
     return jsonify({"users_by_role": by("users", "role"), "users_by_status": by("users", "status"),
-                    "pending_applications": count("applications", {"status": {"$in": ["submitted", "under_review"]}}),
+                    "pending_applications": count("applications", {"status": {"$in": ["submitted", "under_review"]}}) + legacy_pending_partners,
                     
                     "orders_by_status": by("orders", "status"), "paid_volume": round(sum(p["amount"] for p in paid) + sum(o["total"] for o in cod_paid), 2),
                     "refunds_pending": count("orders", {"payment.status": "refund_pending"}),
@@ -101,6 +105,9 @@ def approve_partner(uid_):
     if u["role"] != "delivery_partner" or u["status"] != "pending_verification":
         raise ApiError(409, "bad_state", "Only pending delivery partners are approved here.")
     db().users.update_one({"_id": uid_}, {"$set": {"status": "active", "updated_at": now()}})
+    db().applications.update_one({"_id": uid_, "status": {"$in": ["submitted", "under_review"]}},
+                                 {"$set": {"status": "approved", "updated_at": now()},
+                                  "$push": {"history": {"status": "approved", "at": now(), "by": g.user["_id"], "note": None}}})
     audit("user.approve", "user", uid_, before={"status": u["status"]}, after={"status": "active"})
     return jsonify(public_user(_user(uid_)))
 
@@ -109,11 +116,33 @@ def approve_partner(uid_):
 @bp.get("/admin/applications")
 @auth(**ADMIN)
 def applications():
-    q = {"status": request.args["status"]} if request.args.get("status") else {}
+    status = request.args.get("status")
+    q = {"status": status} if status else {}
     def m(a):
         u = db().users.find_one({"_id": a["user_id"]})
         return {**out(a), "user": {"name": u["name"], "email": u["email"], "phone": u["phone"]}}
-    return jsonify(paged(db().applications, q, [("updated_at", -1)], m))
+    try:
+        page = max(int(request.args.get("page", 1)), 1)
+        per = min(max(int(request.args.get("per_page", 20)), 1), 50)
+    except ValueError:
+        raise ApiError(422, "validation_error", "page and per_page must be numbers")
+    limit = page * per
+    app_total = db().applications.count_documents(q)
+    rows = list(db().applications.find(q).sort("updated_at", -1).limit(limit))
+    legacy_total = 0
+    if status in (None, "submitted"):
+        known_ids = [a["_id"] for a in db().applications.find({"role": "delivery_partner"}, {"_id": 1})]
+        legacy_query = {"role": "delivery_partner", "status": "pending_verification", "_id": {"$nin": known_ids}}
+        legacy_total = db().users.count_documents(legacy_query)
+        for u in db().users.find(legacy_query).sort("updated_at", -1).limit(limit):
+            rows.append({"_id": u["_id"], "user_id": u["_id"], "role": "delivery_partner", "status": "submitted",
+                         "profile": {}, "history": [], "legacy": True,
+                         "created_at": u["created_at"], "updated_at": u["updated_at"]})
+    rows.sort(key=lambda a: a.get("updated_at", ""), reverse=True)
+    total = app_total + legacy_total
+    start = (page - 1) * per
+    return jsonify({"items": [m(a) for a in rows[start:start + per]], "page": page, "per_page": per,
+                    "total": total, "pages": (total + per - 1) // per})
 
 
 def _review(uid_, allowed, new, note=None, user_status=None):
@@ -141,7 +170,11 @@ def app_approve(uid_): return _review(uid_, ("submitted", "under_review"), "appr
 
 @bp.post("/admin/applications/<uid_>/reject")
 @auth(**ADMIN)
-def app_reject(uid_): return _review(uid_, ("submitted", "under_review"), "rejected", text(body(), "reason", max=300))
+def app_reject(uid_):
+    a = db().applications.find_one({"_id": uid_})
+    if not a: raise ApiError(404, "not_found", "Application not found.")
+    return _review(uid_, ("submitted", "under_review"), "rejected", text(body(), "reason", max=300),
+                   "rejected" if a["role"] == "delivery_partner" else None)
 
 
 @bp.post("/admin/applications/<uid_>/suspend")
@@ -233,7 +266,10 @@ def admin_orders():
 def partners():
     rows = []
     for u in db().users.find({"role": "delivery_partner"}):
-        rows.append({**public_user(u), "open_jobs": db().orders.count_documents({"delivery.partner_id": u["_id"], "status": {"$in": ["confirmed", "preparing", "ready_for_pickup", "in_transit"]}})})
+        rows.append({**public_user(u), "open_jobs": db().orders.count_documents({
+            "status": {"$in": ["confirmed", "preparing", "ready_for_pickup", "in_transit"]},
+            "$or": [{"delivery.partner_id": u["_id"]}, {"delivery.offered_partner_id": u["_id"]}],
+        })})
     return jsonify({"items": rows})
 
 
@@ -251,12 +287,16 @@ def assign(oid):
     else:  # auto-assign to the least busy active partner
         p = least_busy_partner()
         if not p: raise ApiError(409, "no_partner", "No active delivery partners available.")
-    dl = {"status": "assigned", "partner_id": p["_id"], "assigned_at": now(), "location": None, "location_updated_at": None, "eta_at": None}
+    dl = {"status": "offered", "partner_id": None, "offered_partner_id": p["_id"], "location": None,
+          "location_updated_at": None, "eta_at": None}
     if o["status"] == "delivery_failed":
-        o = set_status(o, "ready_for_pickup", "Re-assigned after failed delivery", {"delivery": dl})
+        o = set_status(o, "ready_for_pickup", "Offered to a delivery partner after failed delivery", {"delivery": dl})
     else:
-        db().orders.update_one({"_id": oid}, {"$set": {"delivery": dl, "updated_at": now()}})
-        audit("delivery.assign", "order", oid, after={"partner_id": p["_id"]})
+        result = db().orders.update_one({"_id": oid, "status": o["status"], "delivery.status": o["delivery"]["status"]},
+                                        {"$set": {"delivery": dl, "updated_at": now()}})
+        if not result.modified_count:
+            raise ApiError(409, "conflict", "This order was just updated. Reload and try again.")
+        audit("delivery.offer", "order", oid, after={"partner_id": p["_id"]})
     notify(p["_id"], "delivery_assigned", order_no=o["order_no"], order_id=oid)
     return jsonify(order_view(db().orders.find_one({"_id": oid}), g.user))
 

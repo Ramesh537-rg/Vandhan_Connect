@@ -29,17 +29,24 @@ function Applications() {
   const [page, setPage] = useState(1)
   const q = useLoad(() => api('/admin/applications' + qs({ status, page })), [status, page])
   const [act, Box] = useAction()
-  const go = (id, path, body, ok) => act(async () => { await api(`/admin/applications/${id}/${path}`, { method: 'POST', body: body || {} }); q.reload() }, ok)
+  const go = (a, path, body, ok) => act(async () => {
+    if (a.legacy && path === 'approve') await api(`/admin/users/${a.id}/approve`, { method: 'POST' })
+    else if (a.legacy && path === 'reject') await api(`/admin/users/${a.id}/status`, { method: 'POST', body: { status: 'rejected', reason: body.reason } })
+    else await api(`/admin/applications/${a.id}/${path}`, { method: 'POST', body: body || {} })
+    q.reload()
+  }, ok)
   return <div className="stack"><Select label="Show" value={status} onChange={(e) => { setPage(1); setStatus(e.target.value) }} options={[['submitted', 'Submitted'], ['under_review', 'Under review'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['suspended', 'Suspended'], ['draft', 'Drafts']]} /><Box />
     <Async q={q} empty="No applications in this state.">{(d) => <>{d.items.map((a) => <div key={a.id} className="card stack">
       <div className="row"><b className="grow">{a.profile.business_name || a.user.name} <span className="muted small">({a.role})</span></b><Badge v={a.status} /></div>
-      <p className="small">{a.user.name} Â· {a.user.email} Â· {a.user.phone}<br />{a.profile.address?.line1}, {a.profile.address?.district}, {a.profile.address?.state} {a.profile.address?.pincode}<br />
-        {a.profile.id_proof_type}: {a.profile.id_proof_number} Â· Licence: {a.profile.licence_number || 'â€”'} Â· GST: {a.profile.gst_number || 'â€”'}</p>
+      <p className="small">{a.user.name} Â· {a.user.email} Â· {a.user.phone}
+        {a.role !== 'delivery_partner' && <><br />{a.profile.address?.line1}, {a.profile.address?.district}, {a.profile.address?.state} {a.profile.address?.pincode}<br />
+          {a.profile.id_proof_type}: {a.profile.id_proof_number} Â· Licence: {a.profile.licence_number || 'â€”'} Â· GST: {a.profile.gst_number || 'â€”'}</>}</p>
+      {a.role === 'delivery_partner' && <p className="small muted">Delivery partner account review. Approving activates this partner so they can accept available orders.</p>}
       {a.profile.document_ids?.length > 0 && <p className="small">Documents: {a.profile.document_ids.map((id, i) => <a key={id} href="#doc" onClick={async (e) => { e.preventDefault(); const r = await fetch(`/api/documents/${id}`, { headers: { Authorization: 'Bearer ' + localStorage.getItem('vc_token') } }); window.open(URL.createObjectURL(await r.blob())) }}>Document {i + 1} </a>)}</p>}
-      <div className="row">{a.status === 'submitted' && <button className="btn sm ghost" onClick={() => go(a.id, 'review', {}, 'Marked under review.')}>Start review</button>}
-        {['submitted', 'under_review'].includes(a.status) && <><button className="btn sm" onClick={() => go(a.id, 'approve', {}, 'Approved. The account is now active.')}>Approve</button>
-          <button className="btn sm danger" onClick={() => { const r = prompt('Reason for rejection (shown to the applicant):'); r && go(a.id, 'reject', { reason: r }, 'Rejected.') }}>Reject</button></>}
-        {a.status === 'approved' && <button className="btn sm danger" onClick={() => { const r = prompt('Reason for suspension:'); r && go(a.id, 'suspend', { reason: r }, 'Suspended. Their listings were paused.') }}>Suspend</button>}</div></div>)}<Pager data={d} page={page} setPage={setPage} /></>}</Async></div>
+      <div className="row">{a.status === 'submitted' && !a.legacy && <button className="btn sm ghost" onClick={() => go(a, 'review', {}, 'Marked under review.')}>Start review</button>}
+        {['submitted', 'under_review'].includes(a.status) && <><button className="btn sm" onClick={() => go(a, 'approve', {}, 'Approved. The account is now active.')}>Approve</button>
+          <button className="btn sm danger" onClick={() => { const r = prompt('Reason for rejection (shown to the applicant):'); r && go(a, 'reject', { reason: r }, 'Rejected.') }}>Reject</button></>}
+        {a.status === 'approved' && <button className="btn sm danger" onClick={() => { const r = prompt('Reason for suspension:'); r && go(a, 'suspend', { reason: r }, 'Suspended. Their listings were paused.') }}>Suspend</button>}</div></div>)}<Pager data={d} page={page} setPage={setPage} /></>}</Async></div>
 }
 
 
@@ -218,8 +225,8 @@ function Orders() {
       {d.items.map((o) => <Fragment key={o.id}><tr><td><a href="#o" onClick={(e) => { e.preventDefault(); setOpen(open === o.id ? null : o.id) }}>{o.order_no}</a><div className="small muted">{when(o.created_at)}</div></td><td>{o.type}</td><td className="small">{o.vendor.name} â†’ {o.shipping?.name}</td><td>{money(o.total)}</td>
         <td><Badge v={o.status} /><div className="small muted">{o.delivery.status !== 'unassigned' && `delivery: ${o.delivery.status}`}</div></td><td><Badge v={o.payment?.status} /></td>
         <td className="row">{['ready_for_pickup', 'delivery_failed'].includes(o.status) && ['unassigned', 'failed'].includes(o.delivery.status) && <>
-          <button className="btn sm" onClick={() => go(o.id, 'assign', {}, 'Auto-assigned to the least busy partner.')}>Auto-assign</button>
-          <select aria-label="Choose partner" defaultValue="" onChange={(e) => e.target.value && go(o.id, 'assign', { partner_id: e.target.value }, 'Assigned.')}><option value="">Pick partnerâ€¦</option>{(ps.data?.items || []).filter((p) => p.status === 'active').map((p) => <option key={p.id} value={p.id}>{p.name} ({p.open_jobs})</option>)}</select></>}
+          <button className="btn sm" onClick={() => go(o.id, 'assign', {}, 'Offered to the least busy partner; they must accept it to claim the order.')}>Offer to partner</button>
+          <select aria-label="Offer to partner" defaultValue="" onChange={(e) => e.target.value && go(o.id, 'assign', { partner_id: e.target.value }, 'Offered. The partner must accept before it is assigned.')}><option value="">Choose partner to offer...</option>{(ps.data?.items || []).filter((p) => p.status === 'active').map((p) => <option key={p.id} value={p.id}>{p.name} ({p.open_jobs})</option>)}</select></>}
           {['refund_pending', 'paid'].includes(o.payment?.status) && o.payment.method === 'online' && <button className="btn sm ghost" onClick={() => { const r = prompt('Reason for refund:'); r && go(o.id, 'refund', { reason: r }, 'Refund requested. It completes when the payment provider confirms it.') }}>Request refund</button>}
           {o.status === 'delivery_failed' && <button className="btn sm ghost" onClick={() => { const r = prompt('Reason for returning to the seller:'); r && go(o.id, 'return', { reason: r }, 'Returned to seller. Stock restored.') }}>Return to seller</button>}
           {(o.payment?.refunds || []).filter((r) => r.status === 'requested').map((r) => <button key={r.id} className="btn sm" onClick={() => act(async () => { await api(`/admin/refunds/${r.id}/mock-confirm`, { method: 'POST' }); q.reload() }, 'Provider confirmed the refund.')}>Confirm refund â‚¹{r.amount} (demo provider)</button>)}

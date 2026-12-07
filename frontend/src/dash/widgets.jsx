@@ -31,12 +31,16 @@ export function Hero({ eyebrow, title, text, actions }) {
   const { t } = useApp()
   return (
     <section className="dash-hero">
-      <div style={{ minWidth: 0, flex: '1 1 320px' }}>
+      <div className="dash-hero-copy">
         {eyebrow && <span className="dash-eyebrow">{t(eyebrow)}</span>}
         <h1>{t(title)}</h1>
         {text && <p>{t(text)}</p>}
+        {actions && <div className="dash-hero-actions">{actions}</div>}
       </div>
-      {actions && <div className="dash-hero-actions">{actions}</div>}
+      <figure className="dash-hero-photo">
+        <img src="/community-market.jpg" alt={t('A forest produce seller arranging fresh harvest at a local market.')} />
+        <figcaption>{t('Fresh from our communities')}</figcaption>
+      </figure>
     </section>
   )
 }

@@ -13,10 +13,10 @@ export default function Delivery() {
     const timer = setInterval(q.reload, 15000)
     return () => clearInterval(timer)
   }, [tab, q.reload])
-  if (!user.approved) return <div className="card"><h1>{t('Deliveries')}</h1><p>Your account is waiting for admin approval. You will see assigned deliveries here once it is active.</p></div>
-  return <><h1>{t('Deliveries')}</h1><Tabs tabs={[['active', 'Assigned to me'], ['history', 'Completed']]} tab={tab} setTab={(x) => { setPage(1); setTab(x) }} />
+  if (!user.approved) return <div className="card"><h1>{t('Deliveries')}</h1><p>Your account is waiting for admin approval. Available jobs will appear here after it is active.</p></div>
+  return <><h1>{t('Deliveries')}</h1><Tabs tabs={[['active', 'Available jobs & my deliveries'], ['history', 'Completed']]} tab={tab} setTab={(x) => { setPage(1); setTab(x) }} />
     <Box />
-    <Async q={q} empty={tab === 'active' ? 'No deliveries assigned right now.' : 'No completed deliveries yet.'}>
+    <Async q={q} empty={tab === 'active' ? 'No available jobs or active deliveries right now.' : 'No completed deliveries yet.'}>
       {(d) => <><div className="stack">{d.items.map((o) => <Job key={o.id} o={o} reload={q.reload} act={act} />)}</div><Pager data={d} page={page} setPage={setPage} /></>}</Async></>
 }
 
@@ -35,6 +35,7 @@ function Job({ o, reload, act }) {
   const lastPosition = useRef(null)
   const ds = o.delivery.status
   const cod = o.payment?.method === 'cash_on_delivery'
+  const claimed = Boolean(o.delivery.partner_id)
   const canTrack = ['picked_up', 'in_transit', 'attempted'].includes(ds)
   const send = (action, extra = {}, ok) => act(async () => { await api(`/delivery/jobs/${o.id}/update`, { method: 'POST', body: { action, ...extra } }); reload() }, ok)
   const upload = async (f) => { if (f) act(async () => { setProof((await uploadImage(f)).url) }, 'Photo attached.') }
@@ -96,14 +97,14 @@ function Job({ o, reload, act }) {
   }, [])
   return <div className="card stack">
     <div className="row"><b className="grow">{o.order_no} <span className="muted small">({o.type})</span></b><Badge v={ds} /><Badge v={o.status} /></div>
-    <div className="form"><div><b>{t('Pick up from')}</b><p className="small">{o.pickup?.name}, {o.pickup?.phone}<br />{o.pickup?.address && `${o.pickup.address.line1}, ${o.pickup.address.district}, ${o.pickup.address.pincode}`}</p></div>
-      <div><b>{t('Deliver to')}</b><p className="small">{o.shipping?.name}, {o.shipping?.phone}<br />{o.shipping?.line1}, {o.shipping?.district}, {o.shipping?.pincode}</p></div>
+    <div className="form"><div><b>{t('Pick up from')}</b><p className="small">{claimed ? <>{o.pickup?.name}, {o.pickup?.phone}<br />{o.pickup?.address && `${o.pickup.address.line1}, ${o.pickup.address.district}, ${o.pickup.address.pincode}`}</> : `${o.vendor?.name}, ${o.vendor?.district}`}</p></div>
+      <div><b>{t('Deliver to')}</b><p className="small">{claimed ? <>{o.shipping?.name}, {o.shipping?.phone}<br />{o.shipping?.line1}, {o.shipping?.district}, {o.shipping?.pincode}</> : `${o.shipping?.district}, ${o.shipping?.state}`}</p></div>
       <div><b>Items</b><p className="small">{o.items.map((i) => `${i.name} × ${i.quantity} ${i.unit}`).join(', ')}</p></div></div>
     <Timeline items={o.history} />
     {o.delivery.attempts > 0 && <p className="small muted">Failed attempts so far: {o.delivery.attempts}</p>}
-    {['confirmed', 'preparing'].includes(o.status) && ds === 'assigned' && <p className="small muted">{t('Waiting for seller to prepare this order.')}</p>}
+    {['confirmed', 'preparing'].includes(o.status) && ['assigned', 'unassigned', 'offered'].includes(ds) && <p className="small muted">{t('Waiting for seller to prepare this order.')}</p>}
     <div className="row">
-      {ds === 'assigned' && o.status === 'ready_for_pickup' && <><button className="btn" onClick={() => send('accept', {}, 'Accepted.')}>{t('Accept delivery')}</button><button className="btn ghost" onClick={() => send('decline', {}, 'Declined.')}>Decline</button></>}
+      {['assigned', 'unassigned', 'offered'].includes(ds) && o.status === 'ready_for_pickup' && <><button className="btn" onClick={() => send('accept', {}, 'Accepted. This order is now assigned to you.')}>{t('Accept delivery')}</button>{ds === 'offered' && <button className="btn ghost" onClick={() => send('decline', {}, 'Offer declined.')}>Decline</button>}</>}
       {ds === 'accepted' && <><button className="btn" onClick={() => send('pickup', {}, 'Marked as picked up.')}>{t('Mark picked up')}</button><button className="btn ghost" onClick={() => send('decline', {}, 'Declined.')}>Decline</button></>}
       {['picked_up', 'attempted'].includes(ds) && <button className="btn ghost" onClick={() => send('in_transit', {}, 'Marked in transit.')}>{t('Mark in transit')}</button>}
     </div>
@@ -115,11 +116,11 @@ function Job({ o, reload, act }) {
       {trackingMessage && <p className="ok-msg" role="status">{trackingMessage}</p>}
       {trackingError && <p className="err" role="alert">{trackingError}</p>}
     </div>}
-    {['picked_up', 'in_transit', 'attempted'].includes(ds) && <div className="card stack"><h3>{t('Complete this delivery')}</h3><div className="form">
+    {['in_transit', 'attempted'].includes(ds) && <div className="card stack"><h3>{t('Complete this delivery')}</h3><p className="small muted">{t('After you reach the buyer, confirm delivery with the customer code or proof photo.')}</p><div className="form">
       {o.type === 'retail' && <Input label="Customer's delivery code" inputMode="numeric" maxLength={4} value={otp} onChange={(e) => setOtp(e.target.value)} />}
       <div><label>Proof photo {o.type === 'wholesale' ? '(required)' : '(or use the code)'}</label><input type="file" accept="image/*" onChange={(e) => upload(e.target.files[0])} />{proof && <p className="small muted">Photo attached</p>}</div></div>
       {cod && <label className="small"><input type="checkbox" style={{ width: 'auto' }} checked={cashCollected} onChange={(e) => setCashCollected(e.target.checked)} /> {t('I confirm that I collected the cash payment.')}</label>}
-      <button className="btn" disabled={(cod && !cashCollected) || (o.type === 'wholesale' && !proof)} onClick={() => send('deliver', { otp, proof_url: proof, cash_collected: cod ? cashCollected : undefined }, 'Delivered.')}>{t('Mark delivered')}</button>
+      <button className="btn" disabled={(cod && !cashCollected) || (o.type === 'wholesale' && !proof)} onClick={() => send('deliver', { otp, proof_url: proof, cash_collected: cod ? cashCollected : undefined }, 'Delivery completed.')}>{t('Mark delivery complete')}</button>
       <div className="row"><input style={{ maxWidth: 320 }} placeholder="Reason (for an attempt or a failed delivery)" value={reason} onChange={(e) => setReason(e.target.value)} /><button className="btn ghost sm" disabled={!reason} onClick={() => send('attempt', { reason }, 'Attempt recorded. You can try again.')}>{t('Record failed attempt')}</button><button className="btn danger sm" disabled={!reason} onClick={() => send('fail', { reason, proof_url: proof }, 'Reported as failed.')}>Report failed delivery</button></div></div>}
   </div>
 }
