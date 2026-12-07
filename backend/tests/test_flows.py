@@ -248,7 +248,7 @@ def test_wholesale_moq_stock_inventory_and_resale_limits(w):
     oid = r["order"]["id"]
     assert w.pay(dt, r["payment"]["ref"])[0] == 200
     for st_ in ("preparing", "ready_for_pickup"): assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": st_}, tok=st)[0] == 200
-    assert w.api.get(f"/api/orders/{oid}", tok=dt)[1]["delivery"]["status"] == "unassigned"
+    assert w.api.get(f"/api/orders/{oid}", tok=dt)[1]["delivery"]["status"] == "offered"
     for a in ("accept", "pickup"): assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": a}, tok=dp)[0] == 200
     assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "in_transit"}, tok=dp)[0] == 200
     assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "deliver"}, tok=dp)[0] == 422  # wholesale needs proof photo
@@ -259,7 +259,7 @@ def test_wholesale_moq_stock_inventory_and_resale_limits(w):
     assert w.api.post(f"/api/dealer/orders/{oid}/receive", {"received_qty": 18}, tok=dt)[0] == 409
     assert w.app.extensions["db"].tickets.count_documents({"type": "dispute", "auto": True}) == 1
     inv = w.api.get("/api/dealer/inventory", tok=dt)[1]["items"][0]
-    mk = lambda q: w.api.post("/api/vendor/products", {"inventory_id": inv["id"], "quantity": q, "retail_price": 150, "photos": [w.photo(dt)]}, tok=dt)
+    mk = lambda q: w.api.post("/api/vendor/products", {"inventory_id": inv["id"], "quantity": q, "retail_price": 150}, tok=dt)
     assert mk(19)[0] == 422                                             # above received stock
     s, rp = mk(10)
     assert s == 201 and rp["source"]["order_id"] == oid and rp["origin"]["region"] == "Nallamala"
@@ -391,7 +391,7 @@ def bulk_received(w, st, dt, dp, dpid, pid, qty, received=None, **recv):
 
 
 def resale(w, dt, inv_id, qty, price=150):
-    s, rp = w.api.post("/api/vendor/products", {"inventory_id": inv_id, "quantity": qty, "retail_price": price, "photos": [w.photo(dt)]}, tok=dt)
+    s, rp = w.api.post("/api/vendor/products", {"inventory_id": inv_id, "quantity": qty, "retail_price": price}, tok=dt)
     assert s == 201, rp
     assert rp["status"] == "active"
     return rp["id"]
@@ -416,6 +416,126 @@ def test_seller_listing_fields_photos_and_units(w):
     assert s == 201 and p["photos"][0] == a                                                          # first photo is the cover
     s, p = w.api.put(f"/api/vendor/products/{p['id']}", {"photos": [b, a]}, tok=st)
     assert s == 200 and p["photos"][0] == b                                                          # cover can be changed
+
+
+def test_dealer_resale_uses_source_photos_and_cannot_upload_product_photos(w):
+    st, _ = w.vendor("seller"); dt, _ = w.vendor("dealer"); dp, dpid = w.partner()
+    pid = w.listing(st, stock=50)
+    _, inv = bulk_received(w, st, dt, dp, dpid, pid, 10)
+    photo = w.photo(dt)
+    payload = {"inventory_id": inv["id"], "quantity": 3, "retail_price": 150, "photos": [photo]}
+    assert w.api.post("/api/vendor/products", payload, tok=dt)[0] == 403
+    created = w.api.post("/api/vendor/products", {k: v for k, v in payload.items() if k != "photos"}, tok=dt)
+    assert created[0] == 201
+    assert created[1]["photos"] == w.app.extensions["db"].products.find_one({"_id": pid})["photos"]
+    assert w.api.put(f"/api/vendor/products/{created[1]['id']}", {"photos": [photo]}, tok=dt)[0] == 403
+
+
+def test_nearest_partner_offer_is_private_and_location_is_not_public(w):
+    st, _ = w.vendor("seller"); near, _ = w.partner(); far, _ = w.partner()
+    pid = w.listing(st)
+    c, _ = w.customer()
+    s, address = w.api.post("/api/me/addresses", {"name": "Ravi", "phone": "9876543210", "line1": "12 MG Road",
+        "district": "Hyderabad", "state": "Telangana", "pincode": "500001",
+        "location": {"latitude": 17.385, "longitude": 78.486}}, tok=c)
+    assert s == 201
+    _, order = buy(w, c, address["id"], pid, 1)
+    oid = order["orders"][0]["id"]
+    assert w.pay(c, order["payment"]["ref"])[0] == 200
+    assert w.api.post("/api/delivery/location", {"latitude": 17.386, "longitude": 78.487, "district": "Other"}, tok=near)[0] == 200
+    assert w.api.post("/api/delivery/location", {"latitude": 18.0, "longitude": 79.0, "district": "Hyderabad"}, tok=far)[0] == 200
+    assert w.api.post("/api/delivery/location", {"latitude": 95, "longitude": 79}, tok=far)[0] == 422
+    assert "delivery_location" not in w.api.get("/api/me", tok=near)[1]
+    for state in ("preparing", "ready_for_pickup"):
+        assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": state}, tok=st)[0] == 200
+    buyer_view = w.api.get(f"/api/orders/{oid}", tok=c)[1]
+    assert buyer_view["delivery"]["status"] == "offered" and buyer_view["delivery"]["expected_delivery_at"]
+    near_jobs = w.api.get("/api/delivery/jobs?scope=active", tok=near)[1]["items"]
+    far_jobs = w.api.get("/api/delivery/jobs?scope=active", tok=far)[1]["items"]
+    assert any(o["id"] == oid for o in near_jobs)
+    assert not any(o["id"] == oid for o in far_jobs)
+    offered = next(o for o in near_jobs if o["id"] == oid)
+    assert "line1" not in offered["shipping"] and "latitude" not in offered["shipping"]
+    assert w.api.req("delete", "/api/delivery/location", tok=far)[0] == 200
+    assert w.api.post("/api/delivery/location", {"district": "Hyderabad"}, tok=far)[1]["sharing"] is False
+    c2, a2 = w.customer()
+    _, order2 = buy(w, c2, a2, pid, 1)
+    oid2 = order2["orders"][0]["id"]
+    assert w.pay(c2, order2["payment"]["ref"])[0] == 200
+    for state in ("preparing", "ready_for_pickup"):
+        assert w.api.post(f"/api/vendor/orders/{oid2}/status", {"status": state}, tok=st)[0] == 200
+    assert any(o["id"] == oid2 for o in w.api.get("/api/delivery/jobs?scope=active", tok=far)[1]["items"])
+    assert w.api.req("delete", "/api/delivery/location", tok=near)[0] == 200
+
+
+def test_order_chat_is_limited_to_buyer_and_seller(w):
+    st, _ = w.vendor("seller"); other_seller, _ = w.vendor("seller")
+    pid = w.listing(st)
+    buyer, address = w.customer(); other_buyer, _ = w.customer()
+    _, order = buy(w, buyer, address, pid, 1)
+    oid = order["orders"][0]["id"]
+    sent = w.api.post(f"/api/orders/{oid}/messages", {"message": "Please confirm the harvest details."}, tok=buyer)
+    assert sent[0] == 201
+    assert w.api.get(f"/api/orders/{oid}/messages", tok=st)[1]["items"][0]["message"] == sent[1]["message"]
+    assert any("sent you a message" in n["body"] for n in w.api.get("/api/notifications", tok=st)[1]["items"])
+    reply = w.api.post(f"/api/orders/{oid}/messages", {"message": "Yes, I can confirm the harvest details."}, tok=st)
+    assert reply[0] == 201
+    buyer_messages = w.api.get(f"/api/orders/{oid}/messages", tok=buyer)[1]["items"]
+    assert buyer_messages[0]["sender_id"] == reply[1]["sender_id"] and buyer_messages[0]["message"] == reply[1]["message"]
+    assert any("sent you a message" in n["body"] for n in w.api.get("/api/notifications", tok=buyer)[1]["items"])
+    assert w.api.get(f"/api/orders/{oid}/messages", tok=other_buyer)[0] == 404
+    assert w.api.post(f"/api/orders/{oid}/messages", {"message": "intrusion"}, tok=other_seller)[0] == 404
+    assert w.api.get(f"/api/orders/{oid}/messages", tok=w.admin)[0] == 403
+
+
+def test_seven_day_return_requires_seller_review_and_supports_cod(w):
+    st, _ = w.vendor("seller"); pid = w.listing(st, stock=10)
+    buyer, address = w.customer(); dp, _ = w.partner()
+    _, order = buy(w, buyer, address, pid, 2, "cash_on_delivery")
+    oid = order["orders"][0]["id"]
+    for state in ("preparing", "ready_for_pickup"):
+        assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": state}, tok=st)[0] == 200
+    for action in ("accept", "pickup", "in_transit"):
+        assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": action}, tok=dp)[0] == 200
+    otp = w.api.get(f"/api/orders/{oid}", tok=buyer)[1]["delivery_otp"]
+    assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "deliver", "otp": otp, "cash_collected": True}, tok=dp)[0] == 200
+    assert w.api.post(f"/api/orders/{oid}/returns", {"reason": "The product was damaged."}, tok=buyer)[0] == 201
+    assert w.api.post(f"/api/orders/{oid}/returns", {"reason": "Duplicate request"}, tok=buyer)[0] == 409
+    assert w.api.post(f"/api/vendor/orders/{oid}/return", {"decision": "approve"}, tok=st)[0] == 200
+    assert w.api.get(f"/api/orders/{oid}", tok=buyer)[1]["return_request"]["status"] == "approved"
+    received = w.api.post(f"/api/vendor/orders/{oid}/return/receive", tok=st)
+    assert received[0] == 200 and received[1]["status"] == "returned"
+    assert received[1]["return_request"]["status"] == "received_support_required"
+    assert w.app.extensions["db"].products.find_one({"_id": pid})["stock"] == 10
+    assert w.app.extensions["db"].tickets.count_documents({"order_id": oid, "type": "support"}) == 1
+    assert w.api.get(f"/api/orders/{oid}", tok=buyer)[1]["delivery"]["partner_phone"]
+
+
+def test_return_window_closes_after_seven_days(w):
+    st, _ = w.vendor("seller"); pid = w.listing(st)
+    buyer, address = w.customer()
+    _, order = buy(w, buyer, address, pid, 1)
+    oid = order["orders"][0]["id"]
+    w.app.extensions["db"].orders.update_one({"_id": oid}, {"$set": {"status": "delivered", "delivery.status": "delivered",
+        "delivery.delivered_at": "2020-01-01T00:00:00.000000Z"}})
+    assert w.api.post(f"/api/orders/{oid}/returns", {"reason": "Too late"}, tok=buyer)[0] == 409
+
+
+def test_online_return_refund_waits_for_provider_confirmation(w):
+    st, _ = w.vendor("seller"); pid = w.listing(st, stock=5)
+    buyer, address = w.customer(); dp, dpid = w.partner()
+    _, order = buy(w, buyer, address, pid, 1)
+    oid = order["orders"][0]["id"]
+    assert w.pay(buyer, order["payment"]["ref"])[0] == 200
+    fulfil(w, oid, st, buyer, dp, dpid)
+    assert w.api.post(f"/api/orders/{oid}/returns", {"reason": "Item was not as expected."}, tok=buyer)[0] == 201
+    assert w.api.post(f"/api/vendor/orders/{oid}/return", {"decision": "approve"}, tok=st)[0] == 200
+    returned = w.api.post(f"/api/vendor/orders/{oid}/return/receive", tok=st)
+    assert returned[0] == 200 and returned[1]["payment"]["status"] == "refund_pending"
+    refund_id = returned[1]["return_request"]["refund_id"]
+    assert w.api.get(f"/api/orders/{oid}", tok=buyer)[1]["payment"]["status"] == "refund_pending"
+    assert w.api.post(f"/api/admin/refunds/{refund_id}/mock-confirm", tok=w.admin)[1]["status"] == "processed"
+    assert w.api.get(f"/api/orders/{oid}", tok=buyer)[1]["payment"]["status"] == "refunded"
 
 
 def test_wholesale_listing_requires_price_moq_and_valid_tiers(w):
@@ -747,7 +867,7 @@ def test_failed_attempts_return_to_seller_and_restore_stock(w):
     _, r = buy(w, c, a, pid, 2); oid = r["orders"][0]["id"]
     assert w.pay(c, r["payment"]["ref"])[0] == 200
     for s_ in ("preparing", "ready_for_pickup"): assert w.api.post(f"/api/vendor/orders/{oid}/status", {"status": s_}, tok=st)[0] == 200
-    assert w.api.get(f"/api/orders/{oid}", tok=c)[1]["delivery"]["status"] == "unassigned"
+    assert w.api.get(f"/api/orders/{oid}", tok=c)[1]["delivery"]["status"] == "offered"
     for x in ("accept", "pickup", "in_transit"): assert w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": x}, tok=dp)[0] == 200
     code, o = w.api.post(f"/api/delivery/jobs/{oid}/update", {"action": "attempt", "reason": "Gate locked"}, tok=dp)
     assert code == 200 and o["delivery"]["status"] == "attempted"

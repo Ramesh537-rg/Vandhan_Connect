@@ -457,6 +457,8 @@ def create_product():
 
     else:
         # dealer resale listing, linked to received inventory for traceability
+        if "photos" in d:
+            raise ApiError(403, "seller_only", "Only seller accounts can upload product photos.")
         inv_id = text(d, "inventory_id")
         qty = number(d, "quantity", min=1, max=1000000, integer=True)
 
@@ -482,6 +484,7 @@ def create_product():
                 f"You can list at most {inv['available']} {inv['unit']} of this item."
             )
 
+        source_product = db().products.find_one({"_id": inv["source_product_id"]})
         p = {
             **base,
             "name": text(d, "name", required=False, max=120, default=inv["name"]),
@@ -490,7 +493,7 @@ def create_product():
             "unit": inv["unit"],
             "retail_price": retail,
             "stock": qty,
-            "photos": photos_field(d),
+            "photos": (source_product or {}).get("photos", []),
             "origin": inv["origin"],
             "wholesale_enabled": False,
             "wholesale_price": None,
@@ -563,6 +566,8 @@ def edit_product(pid):
         upd["name"] = text(d, "name", min=3, max=120)
     if "description" in d:
         upd["description"] = text(d, "description", required=False, max=1500)
+    if "photos" in d and g.user["role"] != "seller":
+        raise ApiError(403, "seller_only", "Only seller accounts can upload product photos.")
     if "photos" in d:
         upd["photos"] = photos_field(d)
     if "retail_price" in d:

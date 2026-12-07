@@ -8,6 +8,7 @@ from .routes_catalog import vendor_map, sync_stock_status, cart_view
 bp = Blueprint("orders", __name__, url_prefix="/api")
 VENDOR_NEXT = {"confirmed": ["preparing"], "preparing": ["ready_for_pickup"]}
 CANCELLABLE = ("pending_payment", "confirmed", "preparing", "ready_for_pickup")
+VENDOR = dict(roles=("seller", "dealer"), approved=True)
 
 
 # ---------- stock ----------
@@ -42,6 +43,61 @@ def least_busy_partner():
     ]}))
 
 
+def _partner_load(partner_id, order_id):
+    return db().orders.count_documents({
+        "_id": {"$ne": order_id},
+        "status": {"$in": ["confirmed", "preparing", "ready_for_pickup", "in_transit"]},
+        "$or": [{"delivery.partner_id": partner_id}, {"delivery.offered_partner_id": partner_id}],
+    })
+
+
+def _distance_km(a, b):
+    radius = 6371.0
+    lat1, lat2 = math.radians(a["latitude"]), math.radians(b["latitude"])
+    dlat = lat2 - lat1
+    dlon = math.radians(b["longitude"] - a["longitude"])
+    value = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 2 * radius * math.asin(min(1, math.sqrt(value)))
+
+
+def offer_nearest_partner(o, exclude=()):
+    excluded = set(exclude) | set(o.get("delivery", {}).get("declined_partner_ids", []))
+    candidates = [u for u in db().users.find({"role": "delivery_partner", "status": "active"})
+                  if u["_id"] not in excluded and is_approved(u)]
+    if not candidates:
+        return o
+
+    destination = o.get("delivery", {}).get("destination_location")
+    fresh_since = ago(minutes=30)
+    nearby = [(u, u.get("delivery_location", {})) for u in candidates
+              if u.get("delivery_location", {}).get("updated_at", "") >= fresh_since]
+    ranked = []
+    if destination:
+        ranked = [(u, _distance_km(destination, location)) for u, location in nearby
+                  if location.get("latitude") is not None and location.get("longitude") is not None]
+    if ranked:
+        chosen = min(ranked, key=lambda item: (item[1], _partner_load(item[0]["_id"], o["_id"])))[0]
+    else:
+        target_district = (o.get("shipping", {}).get("district") or "").strip().casefold()
+        same_district = [u for u in candidates
+                         if target_district and (u.get("delivery_location", {}).get("district") or "").strip().casefold() == target_district]
+        pool = same_district or candidates
+        chosen = min(pool, key=lambda u: (_partner_load(u["_id"], o["_id"]), u.get("created_at", "")))
+
+    delivery = dict(o.get("delivery", {}))
+    delivery.update(status="offered", partner_id=None, offered_partner_id=chosen["_id"],
+                    location=None, location_updated_at=None, eta_at=None)
+    result = db().orders.update_one(
+        {"_id": o["_id"], "status": "ready_for_pickup", "delivery.status": "unassigned"},
+        {"$set": {"delivery": delivery, "updated_at": now()}}
+    )
+    if not result.modified_count:
+        return db().orders.find_one({"_id": o["_id"]})
+    audit("delivery.offer", "order", o["_id"], after={"partner_id": chosen["_id"]})
+    notify(chosen["_id"], "delivery_assigned", order_no=o["order_no"], order_id=o["_id"])
+    return db().orders.find_one({"_id": o["_id"]})
+
+
 def set_status(o, new, note=None, extra=None):
     """Optimistic transition: fails with 409 if someone else changed the order first. Always audited."""
     ev = {"status": new, "at": now(), "by": g.user["_id"] if getattr(g, "user", None) else "system", "note": note}
@@ -61,8 +117,11 @@ def set_status(o, new, note=None, extra=None):
 
 
 def new_order(**kw):
+    destination = kw.pop("delivery_destination", None)
+    delivery = {"status": "unassigned", "partner_id": None, "destination_location": destination,
+                "expected_delivery_at": later(5)}
     o = {"_id": uid(), "order_no": f"VC{datetime.now(timezone.utc):%y%m%d}-{uid()[:5].upper()}", "status": "pending_payment",
-         "delivery": {"status": "unassigned", "partner_id": None}, "delivery_otp": f"{random.randint(0, 9999):04d}",
+         "delivery": delivery, "delivery_otp": f"{random.randint(0, 9999):04d}",
          "history": [{"status": "pending_payment", "at": now(), "by": g.user["_id"], "note": None}], "currency": "INR", "tax": 0,
          "received": None, "created_at": now(), "updated_at": now(), **kw}
     db().orders.insert_one(o)
@@ -109,19 +168,22 @@ def order_view(o, u):
     buyer, vendor = o["buyer_id"] == uid_, o["vendor_id"] == uid_
     partner = o["delivery"].get("partner_id") == uid_
     delivery_offer = role == "delivery_partner" and o["status"] == "ready_for_pickup" and (
-        o["delivery"].get("status") == "unassigned" or
-        (o["delivery"].get("status") == "offered" and o["delivery"].get("offered_partner_id") == uid_))
+        o["delivery"].get("status") == "offered" and o["delivery"].get("offered_partner_id") == uid_)
     v = {k: o[k] for k in ("order_no", "type", "items", "subtotal", "delivery_fee", "total", "status", "history", "notes",
                            "created_at", "updated_at", "received", "cancel_reason", "buyer_role", "vendor_role", "currency", "tax", "tax_percent",
                            "moq_applied", "price_tier") if k in o}
     v["id"] = o["_id"]
-    v["delivery"] = {k: o["delivery"].get(k) for k in ("status", "partner_id", "assigned_at", "delivered_at", "failure_reason", "proof_url", "attempts")}
+    if (buyer or vendor or staff) and o.get("return_request"):
+        v["return_request"] = o["return_request"]
+    v["delivery"] = {k: o["delivery"].get(k) for k in ("status", "partner_id", "assigned_at", "delivered_at",
+                                                         "failure_reason", "proof_url", "attempts", "expected_delivery_at")}
     if buyer or partner or staff:
         v["delivery"].update({k: o["delivery"].get(k) for k in ("location", "location_updated_at", "eta_at")})
     if buyer and o["delivery"].get("partner_id"):
         partner_user = db().users.find_one({"_id": o["delivery"]["partner_id"]})
         if partner_user:
             v["delivery"]["partner_name"] = partner_user.get("name")
+            v["delivery"]["partner_phone"] = partner_user.get("phone")
     if not (buyer or staff): v["delivery"].pop("proof_url", None) if not partner else None
     if buyer or vendor or partner or staff or delivery_offer:
         v["payment"] = {"method": o["payment"]["method"], "status": o["payment"]["status"],
@@ -344,7 +406,7 @@ def retry_pay(oid):
 
 # ---------- checkout (retail) ----------
 @bp.post("/checkout")
-@auth(roles=("customer",))
+@auth(roles=("customer", "dealer"))
 def checkout():
     d, s = body(), settings()
     method = text(d, "payment_method", required=False, choices=("online", "cash_on_delivery"), default="online")
@@ -378,6 +440,7 @@ def checkout():
                                 vendor_role=items[0]["product"]["vendor"]["role"], items=lines, subtotal=sub,
                                 delivery_fee=s["retail_delivery_fee"], total=round(sub + s["retail_delivery_fee"], 2),
                                 shipping={k: addr[k] for k in ("name", "phone", "line1", "district", "state", "pincode")},
+                                delivery_destination=addr.get("location"),
                                 notes=text(d, "notes", required=False, max=300),
                                 payment={"method": method, "status": "created" if method == "online" else "cod_pending"}))
     for o in orders:
@@ -465,6 +528,8 @@ def wholesale_order():
     o = new_order(type="wholesale", buyer_id=g.user["_id"], buyer_role="dealer", vendor_id=p["vendor_id"], vendor_role="seller",
                   items=[line], subtotal=sub, tax=tax, tax_percent=s["wholesale_tax_percent"], delivery_fee=ship, total=round(sub + tax + ship, 2),
                   moq_applied=p["moq"], price_tier=tier, notes=text(d, "notes", required=False, max=300), shipping=shipping,
+                  delivery_destination=next((a.get("location") for a in g.user.get("addresses", [])
+                                              if a.get("id") == d.get("address_id")), None),
                   payment={"method": method, "status": "credit_pending" if method == "credit_terms"
                            else "created" if method == "online" else "cod_pending"})
     log_move(p["vendor_id"], "dealer_bulk_sale", -qty, product_id=p["_id"], reason="Bulk order " + o["order_no"], order_id=o["_id"])
@@ -494,6 +559,115 @@ def my_orders():
 def get_order(oid): return jsonify(order_view(my_order(oid), g.user))
 
 
+@bp.get("/orders/<oid>/messages")
+@auth(roles=("customer", "dealer", "seller"))
+def order_messages(oid):
+    o = my_order(oid)
+    if g.user["_id"] not in (o["buyer_id"], o["vendor_id"]):
+        raise ApiError(404, "not_found", "Order conversation not found.")
+    return jsonify(paged(db().order_messages, {"order_id": oid}, [("created_at", -1)], out))
+
+
+@bp.post("/orders/<oid>/messages")
+@rate_limit("order_message", 30)
+@auth(roles=("customer", "dealer", "seller"))
+def send_order_message(oid):
+    o = my_order(oid)
+    if g.user["_id"] not in (o["buyer_id"], o["vendor_id"]):
+        raise ApiError(404, "not_found", "Order conversation not found.")
+    message = text(body(), "message", max=2000)
+    recipient_id = o["vendor_id"] if g.user["_id"] == o["buyer_id"] else o["buyer_id"]
+    row = {"_id": uid(), "order_id": oid, "sender_id": g.user["_id"], "recipient_id": recipient_id,
+           "sender_name": g.user.get("name", "User"), "message": message, "created_at": now()}
+    db().order_messages.insert_one(row)
+    notify(recipient_id, "order_message", sender=row["sender_name"], order_no=o["order_no"], order_id=oid)
+    return jsonify(out(row)), 201
+
+
+@bp.post("/orders/<oid>/returns")
+@auth(roles=("customer",))
+def request_return(oid):
+    o = my_order(oid)
+    if o["buyer_id"] != g.user["_id"]:
+        raise ApiError(404, "not_found", "Order not found.")
+    delivered_at = o.get("delivery", {}).get("delivered_at")
+    if o.get("type") != "retail" or o["status"] != "delivered" or not delivered_at:
+        raise ApiError(409, "bad_state", "Only delivered retail orders can be returned.")
+    if delivered_at < ago(days=7):
+        raise ApiError(409, "return_window_closed", "Return requests must be submitted within 7 days of delivery.")
+    if o.get("return_request"):
+        raise ApiError(409, "return_exists", "A return request has already been submitted for this order.")
+    d = body()
+    photo = d.get("photo_url")
+    if photo and not owned_image(photo, g.user["_id"]):
+        raise ApiError(422, "validation_error", "photo_url: upload the evidence photo first", {"photo_url": "invalid"})
+    request_data = {"status": "requested", "reason": text(d, "reason", max=500), "photo_url": photo,
+                    "requested_at": now(), "buyer_id": g.user["_id"]}
+    result = db().orders.update_one({"_id": oid, "status": "delivered", "return_request": {"$exists": False}},
+                                    {"$set": {"return_request": request_data, "updated_at": now()}})
+    if not result.modified_count:
+        raise ApiError(409, "return_exists", "A return request has already been submitted for this order.")
+    audit("order.return_requested", "order", oid, after={"status": "requested"}, note=request_data["reason"])
+    notify(o["vendor_id"], "return_update", order_no=o["order_no"], status="requested", order_id=oid)
+    return jsonify(order_view(db().orders.find_one({"_id": oid}), g.user)), 201
+
+
+@bp.post("/vendor/orders/<oid>/return")
+@auth(**VENDOR)
+def review_return(oid):
+    o, d = vendor_order(oid), body()
+    request_data = o.get("return_request")
+    if o["status"] != "delivered" or not request_data or request_data["status"] != "requested":
+        raise ApiError(409, "bad_state", "There is no return request awaiting review.")
+    decision = text(d, "decision", choices=("approve", "reject"))
+    note = text(d, "note", required=False, max=300)
+    status = "approved" if decision == "approve" else "rejected"
+    updated = {**request_data, "status": status, "seller_note": note, "reviewed_at": now()}
+    result = db().orders.update_one({"_id": oid, "status": "delivered", "return_request.status": "requested"},
+                                    {"$set": {"return_request": updated, "updated_at": now()}})
+    if not result.modified_count:
+        raise ApiError(409, "conflict", "This return request was just reviewed.")
+    audit("order.return_" + status, "order", oid, after={"status": status}, note=note)
+    notify(o["buyer_id"], "return_update", order_no=o["order_no"], status=status, order_id=oid)
+    return jsonify(order_view(db().orders.find_one({"_id": oid}), g.user))
+
+
+@bp.post("/vendor/orders/<oid>/return/receive")
+@auth(**VENDOR)
+def receive_return(oid):
+    o = vendor_order(oid)
+    request_data = o.get("return_request")
+    if o["status"] != "delivered" or not request_data or request_data["status"] != "approved":
+        raise ApiError(409, "bad_state", "Only an approved return can be marked received.")
+    pay = None
+    if o["payment"]["method"] == "online":
+        pay = db().payments.find_one({"_id": o["payment"].get("ref")})
+        if not pay or o["payment"]["status"] != "paid":
+            raise ApiError(409, "bad_state", "The online payment cannot be refunded in its current state.")
+    received = {**request_data, "status": "received", "received_at": now()}
+    updated = set_status(o, "returned", "Seller received the approved customer return",
+                         {"return_request": received, "delivery": {**o["delivery"], "status": "returned"}})
+    for item in o["items"]:
+        release(item["product_id"], item["quantity"], o)
+    if o["payment"]["method"] == "online":
+        refund_id = "rfnd_" + uid()[:14]
+        db().payments.update_one({"_id": pay["_id"]}, {"$push": {"refunds": {
+            "id": refund_id, "order_id": oid, "amount": o["total"], "reason": "Seller-approved customer return",
+            "status": "requested", "at": now(), "by": g.user["_id"]}}})
+        db().orders.update_one({"_id": oid}, {"$set": {"payment.status": "refund_pending", "return_request.refund_id": refund_id,
+                                                       "updated_at": now()}})
+        audit("payment.refund_requested", "order", oid, after={"refund_id": refund_id, "amount": o["total"]},
+              note="Seller-approved customer return")
+    else:
+        ticket_user = db().users.find_one({"_id": o["buyer_id"]})
+        create_ticket(ticket_user, "support", f"COD return refund for {o['order_no']}",
+                      "The seller received your return. Contact support to arrange your cash-on-delivery refund.",
+                      order_id=oid, auto=True)
+        db().orders.update_one({"_id": oid}, {"$set": {"return_request.status": "received_support_required"}})
+    notify(o["buyer_id"], "return_update", order_no=o["order_no"], status="received", order_id=oid)
+    return jsonify(order_view(db().orders.find_one({"_id": oid}), g.user))
+
+
 @bp.post("/orders/<oid>/cancel")
 @auth(roles=("customer", "dealer"))
 def buyer_cancel(oid):
@@ -504,9 +678,6 @@ def buyer_cancel(oid):
 
 
 # ---------- vendor fulfilment ----------
-VENDOR = dict(roles=("seller", "dealer"), approved=True)
-
-
 def vendor_order(oid):
     o = db().orders.find_one({"_id": oid, "vendor_id": g.user["_id"]})
     if not o: raise ApiError(404, "not_found", "Order not found.")
@@ -528,7 +699,16 @@ def vendor_status(oid):
     o, new = vendor_order(oid), text(body(), "status", choices=("preparing", "ready_for_pickup"))
     if new not in VENDOR_NEXT.get(o["status"], []):
         raise ApiError(409, "bad_state", f"Cannot move an order from {o['status']} to {new}.")
-    return jsonify(order_view(set_status(o, new), g.user))
+    delivery = dict(o["delivery"])
+    extra = {}
+    note = "Seller started preparing" if new == "preparing" else "Packed and ready for pickup"
+    if new == "ready_for_pickup":
+        delivery["expected_delivery_at"] = later(3)
+        extra["delivery"] = delivery
+    updated = set_status(o, new, note, extra)
+    if new == "ready_for_pickup":
+        updated = offer_nearest_partner(updated)
+    return jsonify(order_view(updated, g.user))
 
 
 @bp.post("/vendor/orders/<oid>/cancel")
@@ -580,23 +760,48 @@ def jobs():
     else:
         q = {"$or": [
             {"delivery.partner_id": g.user["_id"], "status": {"$in": ["confirmed", "preparing", "ready_for_pickup", "in_transit"]}},
-            {"status": "ready_for_pickup", "delivery.status": "unassigned"},
             {"status": "ready_for_pickup", "delivery.status": "offered", "delivery.offered_partner_id": g.user["_id"]},
         ]}
     return jsonify(paged(db().orders, q, [("updated_at", -1)], lambda o: order_view(o, g.user)))
 
 
-def coordinate(d, key, low, high):
-    value = d.get(key)
-    if isinstance(value, bool):
-        raise ApiError(422, "validation_error", f"{key}: must be a valid coordinate", {key: "invalid"})
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        raise ApiError(422, "validation_error", f"{key}: must be a valid coordinate", {key: "invalid"})
-    if not math.isfinite(value) or not low <= value <= high:
-        raise ApiError(422, "validation_error", f"{key}: coordinate is out of range", {key: "invalid"})
-    return round(value, 6)
+@bp.post("/delivery/location")
+@rate_limit("delivery_availability_location", 120)
+@auth(**DP)
+def delivery_availability_location():
+    d = body()
+    previous = g.user.get("delivery_location") or {}
+    district = text(d, "district", required=False, max=60, default=previous.get("district"))
+    latitude = coordinate(d, "latitude", -90, 90, required=False)
+    longitude = coordinate(d, "longitude", -180, 180, required=False)
+    if (latitude is None) != (longitude is None):
+        raise ApiError(422, "validation_error", "Provide both GPS coordinates or neither.", {"location": "incomplete"})
+    if latitude is None and not district:
+        raise ApiError(422, "validation_error", "Share GPS or enter a service district.", {"location": "required"})
+    location = {"updated_at": now()}
+    if latitude is not None:
+        location.update(latitude=latitude, longitude=longitude)
+    if district:
+        location["district"] = district
+    db().users.update_one({"_id": g.user["_id"], "role": "delivery_partner"},
+                          {"$set": {"delivery_location": location, "updated_at": now()}})
+    return jsonify({"sharing": latitude is not None, "updated_at": location["updated_at"]})
+
+
+@bp.get("/delivery/location")
+@auth(**DP)
+def delivery_availability_status():
+    location = g.user.get("delivery_location") or {}
+    return jsonify({"sharing": bool(location.get("latitude") is not None and location.get("longitude") is not None
+                                  and location.get("updated_at") and location["updated_at"] >= ago(minutes=30)),
+                    "updated_at": location.get("updated_at"), "district": location.get("district")})
+
+
+@bp.delete("/delivery/location")
+@auth(**DP)
+def stop_delivery_availability_location():
+    db().users.update_one({"_id": g.user["_id"]}, {"$unset": {"delivery_location": ""}, "$set": {"updated_at": now()}})
+    return jsonify({"sharing": False})
 
 
 @bp.post("/delivery/jobs/<oid>/tracking")
@@ -630,17 +835,13 @@ def job_update(oid):
     if not o: raise ApiError(404, "not_found", "Delivery job not found.")
     d, ds, act = body(), o["delivery"]["status"], None
     act = text(d, "action", choices=("accept", "decline", "pickup", "attempt", "in_transit", "deliver", "fail"))
-    available = o["status"] == "ready_for_pickup" and (
-        ds == "unassigned" or (ds == "offered" and o["delivery"].get("offered_partner_id") == g.user["_id"]))
+    available = o["status"] == "ready_for_pickup" and ds == "offered" and o["delivery"].get("offered_partner_id") == g.user["_id"]
     if act == "accept":
         if available:
             dl = dict(o["delivery"], status="accepted", partner_id=g.user["_id"], assigned_at=now())
             dl.pop("offered_partner_id", None)
             match = {"_id": oid, "status": "ready_for_pickup", "delivery.status": ds}
-            if ds == "offered":
-                match["delivery.offered_partner_id"] = g.user["_id"]
-            else:
-                match["delivery.partner_id"] = None
+            match["delivery.offered_partner_id"] = g.user["_id"]
             result = db().orders.update_one(match, {"$set": {"delivery": dl, "updated_at": now()},
                 "$push": {"history": {"status": o["status"], "at": now(), "by": g.user["_id"], "note": "Delivery accepted"}}})
             if not result.modified_count:
@@ -653,7 +854,10 @@ def job_update(oid):
         if o["delivery"].get("partner_id") != g.user["_id"] or ds != "assigned":
             raise ApiError(404, "not_found", "Delivery job not found.")
     elif act == "decline" and ds == "offered" and o["delivery"].get("offered_partner_id") == g.user["_id"]:
-        dl = dict(o["delivery"], status="unassigned")
+        declined = list(o["delivery"].get("declined_partner_ids", []))
+        if g.user["_id"] not in declined:
+            declined.append(g.user["_id"])
+        dl = dict(o["delivery"], status="unassigned", declined_partner_ids=declined)
         dl.pop("offered_partner_id", None)
         result = db().orders.update_one({"_id": oid, "delivery.status": "offered",
                                          "delivery.offered_partner_id": g.user["_id"]},
@@ -661,7 +865,8 @@ def job_update(oid):
         if not result.modified_count:
             raise ApiError(409, "conflict", "This offer just changed. Refresh and try again.")
         audit("delivery.decline", "order", oid, note=text(d, "reason", required=False, max=200))
-        return jsonify({"declined": True})
+        updated = offer_nearest_partner(db().orders.find_one({"_id": oid}))
+        return jsonify(order_view(updated, g.user))
     elif o["delivery"].get("partner_id") != g.user["_id"]:
         raise ApiError(404, "not_found", "Delivery job not found.")
     flow = {"accept": ("assigned",), "decline": ("assigned", "accepted"), "pickup": ("accepted",),
@@ -672,11 +877,18 @@ def job_update(oid):
     dl = dict(o["delivery"])
     if act == "accept": dl["status"] = "accepted"; return jsonify(order_view(_save_delivery(o, dl, "Delivery accepted"), g.user))
     if act == "decline":
-        dl.update(status="unassigned", partner_id=None)
+        declined = list(o["delivery"].get("declined_partner_ids", []))
+        if g.user["_id"] not in declined:
+            declined.append(g.user["_id"])
+        dl.update(status="unassigned", partner_id=None, declined_partner_ids=declined)
         dl.pop("offered_partner_id", None)
-        db().orders.update_one({"_id": oid}, {"$set": {"delivery": dl}})
+        result = db().orders.update_one({"_id": oid, "delivery.partner_id": g.user["_id"], "delivery.status": ds},
+                                        {"$set": {"delivery": dl, "updated_at": now()}})
+        if not result.modified_count:
+            raise ApiError(409, "conflict", "This delivery just changed. Refresh and try again.")
         audit("delivery.decline", "order", oid, note=text(d, "reason", required=False, max=200))
-        return jsonify({"declined": True})
+        updated = offer_nearest_partner(db().orders.find_one({"_id": oid}))
+        return jsonify(order_view(updated, g.user))
     if act == "pickup":
         dl["status"] = "picked_up"
         return jsonify(order_view(set_status(o, "in_transit", "Picked up", {"delivery": dl}), g.user))

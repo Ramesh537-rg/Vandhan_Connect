@@ -1,5 +1,5 @@
 """Shared helpers: errors, validation, auth/RBAC, audit log, pagination, settings."""
-import re, uuid, time, threading
+import re, uuid, time, threading, math
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 
@@ -51,6 +51,8 @@ NOTIFY_TEXT = {
         "application_decision": "మీ {role} దరఖాస్తు {decision} అయింది.",
         "delivery_assigned": "ఆర్డర్ {order_no} డెలివరీ కోసం మీకు అందించబడింది. కేటాయించడానికి అంగీకరించండి.",
         "delivery_update": "ఆర్డర్ {order_no}: డెలివరీ {status}.",
+        "order_message": "{sender} ఆర్డర్ {order_no} గురించి మీకు సందేశం పంపారు.",
+        "return_update": "ఆర్డర్ {order_no} రిటర్న్ అభ్యర్థన {status}.",
         "bulk_order": "కొత్త బల్క్ ఆర్డర్ {order_no}: {product} {qty} {unit}.",
         "stock_received": "బల్క్ ఆర్డర్ {order_no}: డీలర్ {qty} {unit} అందినట్లు నిర్ధారించారు.",
         "credit_decision": "ఆర్డర్ {order_no} కోసం క్రెడిట్ నిబంధనలు {decision}.",
@@ -63,6 +65,8 @@ NOTIFY_TEXT = {
         "application_decision": "आपका {role} आवेदन {decision} हुआ है।",
         "delivery_assigned": "ऑर्डर {order_no} डिलीवरी के लिए आपको दिया गया है। इसे लेने के लिए स्वीकार करें।",
         "delivery_update": "ऑर्डर {order_no}: डिलीवरी {status} है।",
+        "order_message": "{sender} ने ऑर्डर {order_no} के बारे में संदेश भेजा।",
+        "return_update": "ऑर्डर {order_no} का रिटर्न अनुरोध {status} है।",
         "bulk_order": "नया बल्क ऑर्डर {order_no}: {product} {qty} {unit}।",
         "stock_received": "बल्क ऑर्डर {order_no}: डीलर ने {qty} {unit} प्राप्ति की पुष्टि की।",
         "credit_decision": "ऑर्डर {order_no} के लिए क्रेडिट शर्तें {decision} हुईं।",
@@ -92,6 +96,8 @@ DEFAULT_TEMPLATES = {
     "application_decision": "Your {role} application was {decision}.",
     "delivery_assigned": "Order {order_no} is offered to you. Accept it to claim the delivery.",
     "delivery_update": "Order {order_no}: delivery is {status}.",
+    "order_message": "{sender} sent you a message about order {order_no}.",
+    "return_update": "The return request for order {order_no} is {status}.",
     "bulk_order": "New bulk order {order_no}: {qty} {unit} of {product}.",
     "stock_received": "Bulk order {order_no}: the dealer confirmed {qty} {unit} received.",
     "credit_decision": "Credit terms for order {order_no} were {decision}.",
@@ -214,6 +220,23 @@ def number(d, k, required=True, min=None, max=None, integer=False, default=None)
     if max is not None and n > max:
         _bad(k, f"must be at most {max}")
     return n
+
+
+def coordinate(d, k, low, high, required=True):
+    value = d.get(k)
+    if value is None or value == "":
+        if required:
+            _bad(k, "is required")
+        return None
+    if isinstance(value, bool):
+        _bad(k, "must be a valid coordinate")
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        _bad(k, "must be a valid coordinate")
+    if not math.isfinite(value) or not low <= value <= high:
+        _bad(k, "coordinate is out of range")
+    return round(value, 6)
 
 
 def phone(d, k="phone", required=True):

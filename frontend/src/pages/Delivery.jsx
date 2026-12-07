@@ -14,10 +14,77 @@ export default function Delivery() {
     return () => clearInterval(timer)
   }, [tab, q.reload])
   if (!user.approved) return <div className="card"><h1>{t('Deliveries')}</h1><p>Your account is waiting for admin approval. Available jobs will appear here after it is active.</p></div>
-  return <><h1>{t('Deliveries')}</h1><Tabs tabs={[['active', 'Available jobs & my deliveries'], ['history', 'Completed']]} tab={tab} setTab={(x) => { setPage(1); setTab(x) }} />
+  return <><h1>{t('Deliveries')}</h1><PartnerLocation /><Tabs tabs={[['active', 'Available jobs & my deliveries'], ['history', 'Completed']]} tab={tab} setTab={(x) => { setPage(1); setTab(x) }} />
     <Box />
     <Async q={q} empty={tab === 'active' ? 'No available jobs or active deliveries right now.' : 'No completed deliveries yet.'}>
       {(d) => <><div className="stack">{d.items.map((o) => <Job key={o.id} o={o} reload={q.reload} act={act} />)}</div><Pager data={d} page={page} setPage={setPage} /></>}</Async></>
+}
+
+function PartnerLocation() {
+  const [district, setDistrict] = useState('')
+  const [sharing, setSharing] = useState(false)
+  const [lastUpdated, setLastUpdated] = useState(null)
+  const [error, setError] = useState('')
+  const watchId = useRef(null)
+  const lastSentAt = useRef(0)
+  const [act, Box] = useAction()
+
+  useEffect(() => {
+    api('/delivery/location').then((r) => {
+      setSharing(r.sharing)
+      setDistrict(r.district || '')
+      setLastUpdated(r.updated_at)
+    }).catch((e) => setError(e.message))
+  }, [])
+  useEffect(() => () => {
+    if (watchId.current !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId.current)
+  }, [])
+
+  const stop = () => {
+    if (watchId.current !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId.current)
+    watchId.current = null
+    setSharing(false)
+    act(async () => {
+      await api('/delivery/location', { method: 'DELETE' })
+      setLastUpdated(null)
+    }, 'Location sharing stopped.')
+  }
+  const start = () => {
+    if (!navigator.geolocation) { setError('Location access is unavailable in this browser.'); return }
+    setError('')
+    watchId.current = navigator.geolocation.watchPosition(async (position) => {
+      if (Date.now() - lastSentAt.current < 15000) return
+      lastSentAt.current = Date.now()
+      try {
+        const result = await api('/delivery/location', { method: 'POST', body: {
+          latitude: position.coords.latitude, longitude: position.coords.longitude,
+          district: district.trim() || undefined,
+        } })
+        setLastUpdated(result.updated_at)
+        setSharing(true)
+      } catch (e) { setError(e.message) }
+    }, (e) => {
+      setError(e.code === 1 ? 'Location permission was denied.' : 'Your current location could not be determined.')
+      if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current)
+      watchId.current = null
+      setSharing(false)
+    }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 })
+    setSharing(true)
+  }
+  const saveDistrict = () => act(async () => {
+    if (!district.trim()) throw new Error('Enter your service district first.')
+    const result = await api('/delivery/location', { method: 'POST', body: { district: district.trim() } })
+    setLastUpdated(result.updated_at)
+    setSharing(false)
+  }, 'Service district saved for fallback matching.')
+  return <div className="card stack">
+    <div><h3>Nearby delivery matching</h3><p className="small muted">Opt in to share your live location while this page is open. Orders are offered to the closest available partner; location is never shown to the customer before you accept. A recent location expires for matching after 30 minutes.</p></div>
+    <div className="row"><Input label="Service district (fallback)" value={district} disabled={sharing} onChange={(e) => setDistrict(e.target.value)} />
+      <button className="btn sm" onClick={sharing ? stop : start}>{sharing ? 'Stop sharing location' : 'Share location'}</button>
+      <button className="btn sm ghost" disabled={sharing} onClick={saveDistrict}>Save district only</button>
+      {lastUpdated && <span className="small muted">Last update {when(lastUpdated)}</span>}</div>
+    <Box />{error && <p className="err small" role="alert">{error}</p>}
+  </div>
 }
 
 function Job({ o, reload, act }) {

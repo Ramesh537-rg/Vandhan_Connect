@@ -8,7 +8,7 @@ bp = Blueprint("auth", __name__, url_prefix="/api")
 
 
 def public_user(u):
-    r = out(u, drop=("password_hash", "token_version", "failed_logins", "locked_until"))
+    r = out(u, drop=("password_hash", "token_version", "failed_logins", "locked_until", "delivery_location"))
     if u["role"] in ("seller", "dealer", "delivery_partner"):
         a = db().applications.find_one({"_id": u["_id"]})
         r["application_status"] = a["status"] if a else None
@@ -142,9 +142,18 @@ def role_upgrade():
 
 # ---------- addresses (data only the owner sees) ----------
 def _address(d):
+    location = d.get("location")
+    if location is not None:
+        if not isinstance(location, dict):
+            raise ApiError(422, "validation_error", "location: provide latitude and longitude", {"location": "invalid"})
+        latitude = coordinate(location, "latitude", -90, 90, required=False)
+        longitude = coordinate(location, "longitude", -180, 180, required=False)
+        if (latitude is None) != (longitude is None):
+            raise ApiError(422, "validation_error", "location: provide both coordinates", {"location": "incomplete"})
+        location = {"latitude": latitude, "longitude": longitude} if latitude is not None else None
     return {"label": text(d, "label", required=False, max=30, default="Home"), "name": text(d, "name", min=2, max=80),
             "phone": phone(d), "line1": text(d, "line1", min=3, max=160), "district": text(d, "district", max=60),
-            "state": text(d, "state", max=60), "pincode": pincode(d)}
+            "state": text(d, "state", max=60), "pincode": pincode(d), **({"location": location} if location else {})}
 
 
 @bp.post("/me/addresses")

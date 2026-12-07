@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useNavigate, useParams, useLocation, Link } from 'react-router-dom'
 import { api, money, when, qs, uploadImage } from '../api'
 import { useLoad, Async, useApp, Badge, useAction, Timeline, Pager, Empty, Select, Input } from '../ui'
+import OrderChat from './OrderChat'
 
 export function Cart() {
   const { t } = useApp()
@@ -47,7 +48,7 @@ export function MyOrders({ type = '' }) {
   return <>
     <div className="row"><h1 className="grow">{t(type === 'wholesale' ? 'My bulk purchases' : 'My orders')}</h1>
       <select aria-label="Filter by status" value={status} onChange={(e) => { setPage(1); setStatus(e.target.value) }}>
-        <option value="">{t('All')}</option>{['pending_payment', 'confirmed', 'preparing', 'ready_for_pickup', 'in_transit', 'delivered', 'cancelled'].map((s) => <option key={s} value={s}>{s.replaceAll('_', ' ')}</option>)}</select></div>
+        <option value="">{t('All')}</option>{['pending_payment', 'confirmed', 'preparing', 'ready_for_pickup', 'in_transit', 'delivered', 'delivery_failed', 'returned', 'cancelled'].map((s) => <option key={s} value={s}>{s.replaceAll('_', ' ')}</option>)}</select></div>
     <Async q={q} empty="No orders yet.">{(d) => <>
       <div className="tablewrap"><table><thead><tr><th>Order</th><th>Items</th><th>Total</th><th>Status</th><th>Payment</th><th>Placed</th></tr></thead><tbody>
         {d.items.map((o) => <tr key={o.id}><td><Link to={`/orders/${o.id}`}>{o.order_no}</Link></td><td>{o.items.map((i) => `${i.name} × ${i.quantity}`).join(', ')}</td>
@@ -85,7 +86,10 @@ export function OrderPage() {
             <button className="btn sm" onClick={() => act(async () => { await api(`/products/${i.product_id}/reviews`, { method: 'POST', body: { order_id: o.id, ...rev[i.product_id], rating: Number(rev[i.product_id].rating) } }); setRev({ ...rev, [i.product_id]: undefined }) }, 'Review posted.')}>Post review</button></div>)}
           {o.type === 'wholesale' && o.price_tier && <p className="small muted">Minimum order {o.moq_applied} {o.items[0].unit} · {o.price_tier.label === 'tier' ? `volume price from ${o.price_tier.min_qty} ${o.items[0].unit}` : 'base wholesale price'} · price fixed when the order was placed</p>}
           <hr /><div className="right">Subtotal {money(o.subtotal)}{o.tax > 0 && <> · Tax {o.tax_percent}% {money(o.tax)}</>} · {o.type === 'wholesale' ? 'Shipping' : 'Delivery'} {money(o.delivery_fee)} · <b>{money(o.total)}</b></div></div>
-        <div className="card"><h3>{t('Progress')}</h3><Timeline items={o.history} /></div>
+        <div className="card"><h3>{t('Progress')}</h3><OrderTracking o={o} />
+          <details><summary className="small">Delivery activity</summary><Timeline items={o.history} /></details></div>
+        {(user.role === 'customer' || user.role === 'dealer') && <OrderChat orderId={o.id} />}
+        {(user.role === 'customer' || user.role === 'dealer') && o.type === 'retail' && <ReturnRequest o={o} reload={q.reload} />}
         <Box />
       </div>
       <aside className="stack" style={{ alignSelf: 'start' }}>
@@ -98,7 +102,8 @@ export function OrderPage() {
           {o.payment?.status === 'refund_pending' && <p className="small">Your refund is being processed by our team.</p>}</div>
         <div className="card stack"><h3>{t('Delivery tracking')}</h3>
           <div className="row"><span className="small muted">{t('Current status')}</span><Badge v={o.delivery?.status} /></div>
-          {o.delivery?.partner_name && <p className="small">{t('Delivery partner')}: {o.delivery.partner_name}</p>}
+          {o.delivery?.partner_name && <p className="small">{t('Delivery partner')}: {o.delivery.partner_name}{o.delivery.partner_phone && <> · <a href={`tel:${o.delivery.partner_phone}`}>{o.delivery.partner_phone}</a></>}</p>}
+          {o.delivery?.expected_delivery_at && <p className="small"><b>Expected delivery:</b> {when(o.delivery.expected_delivery_at)}</p>}
           {o.delivery?.eta_at
             ? <p className="small"><b>{t('Estimated arrival')}:</b> {when(o.delivery.eta_at)}</p>
             : <p className="small muted">{t('Arrival estimate is not available yet.')}</p>}
@@ -122,6 +127,54 @@ export function OrderPage() {
           <button className="btn sm ghost" disabled={issue.length < 5} onClick={() => act(async () => { await api('/tickets', { method: 'POST', body: { type: 'dispute', subject: `Problem with ${o.order_no}`, message: issue, order_id: o.id } }); setIssue('') }, 'Support request sent.')}>{t('Raise support request')}</button></div>
       </aside>
     </div>)}</Async>
+}
+
+function OrderTracking({ o }) {
+  const steps = [
+    ['Order placed', ['pending_payment', 'confirmed', 'preparing', 'ready_for_pickup', 'in_transit', 'delivered', 'returned'].includes(o.status), o.created_at],
+    ['Confirmed', ['confirmed', 'preparing', 'ready_for_pickup', 'in_transit', 'delivered', 'returned'].includes(o.status),
+      o.history.find((h) => h.status === 'confirmed')?.at],
+    ['Packed', ['ready_for_pickup', 'in_transit', 'delivered', 'returned'].includes(o.status),
+      o.history.find((h) => h.status === 'ready_for_pickup')?.at],
+    ['Shipped', ['in_transit', 'delivered', 'returned'].includes(o.status),
+      o.history.find((h) => h.status === 'in_transit')?.at],
+    ['Delivered', ['delivered', 'returned'].includes(o.status), o.delivery?.delivered_at],
+  ]
+  return <ol className="timeline">{steps.map(([label, done, at]) => <li key={label}>
+    <b>{done ? '✓ ' : ''}{label}</b> {at && <span className="muted small">{when(at)}</span>}
+  </li>)}</ol>
+}
+
+function ReturnRequest({ o, reload }) {
+  const [reason, setReason] = useState('')
+  const [photo, setPhoto] = useState(null)
+  const [act, Box] = useAction()
+  const deliveredAt = o.delivery?.delivered_at ? new Date(o.delivery.delivered_at).getTime() : 0
+  const inWindow = deliveredAt > 0 && Date.now() - deliveredAt <= 7 * 24 * 60 * 60 * 1000
+  if (o.return_request) return <div className="card stack">
+    <div className="row"><h3 className="grow">Return request</h3><Badge v={o.return_request.status} /></div>
+    <p className="small">{o.return_request.reason}</p>
+    {o.return_request.photo_url && <a className="small" href={o.return_request.photo_url} target="_blank" rel="noreferrer">View attached photo</a>}
+    {o.return_request.seller_note && <p className="small muted">Seller note: {o.return_request.seller_note}</p>}
+    {o.return_request.status === 'approved' && <p className="small">The seller approved the return. Please contact the seller in the order chat to arrange sending the item back.</p>}
+    {o.return_request.status === 'received_support_required' && <p className="small">The seller received the item. Support will contact you about the cash-on-delivery refund.</p>}
+    {o.return_request.refund_id && <p className="small">Online refund is being processed; the payment provider must confirm it.</p>}
+  </div>
+  if (o.status !== 'delivered' || !inWindow) return null
+  return <form className="card stack" onSubmit={(e) => {
+    e.preventDefault()
+    act(async () => {
+      await api(`/orders/${o.id}/returns`, { method: 'POST', body: { reason, photo_url: photo || undefined } })
+      reload()
+    }, 'Return request sent to the seller.')
+  }}>
+    <h3>Request a return (within 7 days)</h3>
+    <label htmlFor={`return-reason-${o.id}`}>Why are you returning this order?</label>
+    <textarea id={`return-reason-${o.id}`} required minLength="3" maxLength="500" rows="3" value={reason} onChange={(e) => setReason(e.target.value)} />
+    <div><label>Photo evidence (optional)</label><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => e.target.files[0] && act(async () => { setPhoto((await uploadImage(e.target.files[0])).url) })} />{photo && <p className="small muted">Photo attached.</p>}</div>
+    <p className="small muted">The seller reviews this request. Return shipping is arranged with the seller after approval. COD refunds require support assistance.</p>
+    <Box /><button className="btn">Send return request</button>
+  </form>
 }
 
 const METHODS = [['upi', 'UPI'], ['card', 'Card'], ['netbanking', 'Net banking']]

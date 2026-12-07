@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { api, when } from '../api'
 import { useApp, useLoad, Async, Input, useForm, useAction, Badge, Tabs, Empty } from '../ui'
 
-const blank = { label: 'Home', name: '', phone: '', line1: '', district: '', state: 'Telangana', pincode: '' }
+const blank = { label: 'Home', name: '', phone: '', line1: '', district: '', state: 'Telangana', pincode: '', location: null }
 
 export default function Account() {
   const { user, refresh, t } = useApp()
@@ -40,16 +40,34 @@ function Addresses() {
   const [v, on, set] = useForm(blank)
   const [edit, setEdit] = useState(null)
   const [act, Box] = useAction()
+  const [locationError, setLocationError] = useState('')
+  const [locationNotice, setLocationNotice] = useState('')
+  const useCurrentLocation = () => {
+    if (!navigator.geolocation) { setLocationError('Location access is unavailable in this browser.'); return }
+    setLocationError('')
+    setLocationNotice('')
+    navigator.geolocation.getCurrentPosition((position) => {
+      set({ ...v, location: { latitude: position.coords.latitude, longitude: position.coords.longitude } })
+      setLocationNotice('GPS location added to this address.')
+    }, (error) => {
+      setLocationError(error.code === 1 ? 'Location permission was denied.' : 'Your current location could not be determined.')
+    }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 })
+  }
   const save = (e) => { e.preventDefault(); act(async () => {
     await api(edit ? `/me/addresses/${edit}` : '/me/addresses', { method: edit ? 'PUT' : 'POST', body: v }); set(blank); setEdit(null); me.reload() }, 'Address saved.') }
   return <div className="stack">
     <Async q={me}>{(u) => u.addresses.length ? <div className="grid">{u.addresses.map((a) => <div key={a.id} className="card"><b>{a.label}</b><p className="small">{a.name}, {a.phone}<br />{a.line1}, {a.district}, {a.state} {a.pincode}</p>
-      <button className="btn sm ghost" onClick={() => { setEdit(a.id); set(a) }}>Edit</button> <button className="btn sm ghost" onClick={() => act(async () => { await api(`/me/addresses/${a.id}`, { method: 'DELETE' }); me.reload() })}>Delete</button></div>)}</div> : <Empty>No saved addresses yet.</Empty>}</Async>
+      <button className="btn sm ghost" onClick={() => { setEdit(a.id); set({ ...blank, ...a, location: a.location || null }); setLocationError(''); setLocationNotice('') }}>Edit</button> <button className="btn sm ghost" onClick={() => act(async () => { await api(`/me/addresses/${a.id}`, { method: 'DELETE' }); me.reload() })}>Delete</button></div>)}</div> : <Empty>No saved addresses yet.</Empty>}</Async>
     <form className="card" onSubmit={save}><h3>{edit ? 'Edit address' : 'Add an address'}</h3><div className="form">
       <Input label="Label" value={v.label} onChange={on('label')} /><Input label="Recipient name" required value={v.name} onChange={on('name')} />
       <Input label="Recipient mobile" required pattern="[6-9][0-9]{9}" value={v.phone} onChange={on('phone')} /><Input label="Address" full required value={v.line1} onChange={on('line1')} />
       <Input label="District" required value={v.district} onChange={on('district')} /><Input label="State" required value={v.state} onChange={on('state')} />
-      <Input label="PIN code" required pattern="[0-9]{6}" value={v.pincode} onChange={on('pincode')} /></div><Box /><button className="btn">Save address</button></form></div>
+      <Input label="PIN code" required pattern="[0-9]{6}" value={v.pincode} onChange={on('pincode')} />
+      <div className="full stack"><p className="small muted">Optional: share GPS for nearby delivery-partner matching. Your precise address location is not shown to partners before they accept the delivery.</p>
+        <div className="row"><button type="button" className="btn sm ghost" onClick={useCurrentLocation}>Use current location</button>{v.location && <button type="button" className="btn sm ghost" onClick={() => set({ ...v, location: null })}>Remove GPS location</button>}
+          {v.location && <span className="small muted">Location added</span>}</div>
+        {locationNotice && <p className="ok-msg small">{locationNotice}</p>}{locationError && <p className="err small" role="alert">{locationError}</p>}
+      </div></div><Box /><button className="btn">Save address</button></form></div>
 }
 
 function Password() {

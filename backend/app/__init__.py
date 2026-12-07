@@ -84,6 +84,7 @@ def create_app(config=None):
 
 def _indexes(db):
     db.users.create_index("email", unique=True)
+    db.order_messages.create_index([("order_id", 1), ("created_at", -1)])
     for coll, keys in (("products", ["status", "vendor_id", "category"]), ("orders", ["buyer_id", "vendor_id", "status", "delivery.partner_id"]),
                        ("audit", ["at", "entity_id"]), ("tickets", ["status", "user_id"]),
                        ("stock_movements", ["owner_id", "product_id", "inventory_id", "at"]), ("inventory", ["dealer_id"])):

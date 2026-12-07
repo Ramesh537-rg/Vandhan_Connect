@@ -29,7 +29,7 @@ Seeded demo accounts (password `Vandhan@123`):
 | Dealer | dealer@vandhan.test | 9000000006 |
 
 ## Online payment demo
-Checkout creates the order and opens the demo payment sheet straight away, so the flow reads as: cart, checkout, pay, confirmed. Retail buyers and approved dealers can also choose cash on delivery (COD); COD orders become confirmed immediately and become paid only after the partner confirms cash collection at completion. Once a seller marks an order ready, approved delivery partners can see it and the first partner to accept claims the assignment. The sheet shows the order number and the amount. It has three outcomes: pay (success), a simulated decline (the customer can then try again with a fresh payment), or close. Nothing is charged and no card, UPI PIN or bank details are collected. Online orders are marked paid only after the server verifies the gateway signature. Live payments need a real gateway account (see *Not included*).
+Checkout creates the order and opens the demo payment sheet straight away, so the flow reads as: cart, checkout, pay, confirmed. Retail buyers and approved dealers can also choose cash on delivery (COD); COD orders become confirmed immediately and become paid only after the partner confirms cash collection at completion. When the seller marks an order packed, the system offers it to the nearest approved partner with a fresh, consented location. If GPS is unavailable, it prefers the same service district and then the least-busy partner. The partner is assigned only after accepting. The sheet shows the order number and the amount. It has three outcomes: pay (success), a simulated decline (the customer can then try again with a fresh payment), or close. Nothing is charged and no card, UPI PIN or bank details are collected. Online orders are marked paid only after the server verifies the gateway signature. Live payments need a real gateway account (see *Not included*).
 
 ## Languages
 English (default), Telugu (తెలుగు) and Hindi (हिन्दी). Users choose one in the header; the choice is saved to their account and used for their notifications.
@@ -43,16 +43,16 @@ English (default), Telugu (తెలుగు) and Hindi (हिन्दी). U
 | Role | What it can do here |
 |---|---|
 | Visitor | View the forest-products landing page; login is required to browse products |
-| Customer | Addresses, cart, retail checkout, pay, track, cancel, review after delivery, support requests |
-| Seller | Application + approval, listings with photos, retail/wholesale price, MOQ, stock, orders, credit-term decisions |
+| Customer | Addresses (optional consented GPS), cart, retail checkout, pay, track, private order chat, seven-day return requests, cancel, review after delivery, support requests |
+| Seller | Application + approval, product photo uploads, retail/wholesale price, MOQ, stock, orders, private order chat, return decisions, credit-term decisions |
 | Dealer | Application + approval, wholesale browse, bulk orders (online, COD or credit terms), receive stock, resale listings linked to source order, customer orders |
-| Delivery Partner | Admin approval, available jobs claimed by acceptance, pickup, GPS/ETA sharing, delivery completion (code or proof photo; COD cash confirmation), failed |
+| Delivery Partner | Admin approval, consented availability GPS/service district, nearest-order offers claimed by acceptance, pickup, GPS/ETA sharing, delivery completion (code or proof photo; COD cash confirmation), failed |
 | Admin | Approve/reject accounts; product oversight is limited to pausing listings and recording evidence-based verification, plus users, orders, assignment, refunds, tickets and dashboard |
 | System Admin | Admin accounts, platform settings, audit log |
 
 ## Statuses (section 6)
 User: pending_verification, active, suspended, rejected, closed. Application: draft, submitted, under_review, approved, rejected, suspended.
-Listing: newly created listings are published automatically as active (or out_of_stock when stock is zero). On startup, legacy pending_review listings are migrated to active when in stock, or out_of_stock when empty; product verification is separate and does not block visibility. Draft, rejected, paused and archived states remain supported. Admins approve accounts, not products. Dealers see seller listings only when the seller enables wholesale, sets the wholesale price and MOQ, and stock is at least 50 kg/litres (or the equivalent 50,000 g/ml; 50 for other units). Orders add: pending_payment, confirmed, preparing, ready_for_pickup, in_transit, delivered, delivery_failed, cancelled. COD payment status starts at cod_pending and becomes paid only after confirmed delivery.
+Listing: newly created listings are published automatically as active (or out_of_stock when stock is zero). On startup, legacy pending_review listings are migrated to active when in stock, or out_of_stock when empty; product verification is separate and does not block visibility. Draft, rejected, paused and archived states remain supported. Admins approve accounts, not products. Only seller accounts may attach or upload product photos; dealer resale listings reuse the original seller's photos. Dealers see seller listings only when the seller enables wholesale, sets the wholesale price and MOQ, and stock is at least 50 kg/litres (or the equivalent 50,000 g/ml; 50 for other units). Orders add: pending_payment, confirmed, preparing, ready_for_pickup, in_transit, delivered, delivery_failed, returned, cancelled. COD payment status starts at cod_pending and becomes paid only after confirmed delivery.
 
 ## Acceptance criteria (section 8) -> tests in `backend/tests/test_flows.py`
 - Other vendors' products/orders by ID return 404: `test_idor_private_products_and_orders`
@@ -69,7 +69,9 @@ Listing: newly created listings are published automatically as active (or out_of
 - Stock is reserved atomically at checkout and released on cancel/expiry. Unpaid orders expire (setting) via the admin "cancel expired" action or any new checkout; schedule `POST /api/admin/maintenance/expire-unpaid` with cron for production.
 - "Verified" shows only when an admin records evidence; otherwise the product page says origin is seller-supplied.
 - Seller/customer contact data is revealed per role and order state (e.g. delivery partners see addresses only for their assigned jobs).
-- Delivery partners explicitly start GPS sharing after pickup; only the buyer for that order, the assigned partner and staff can see the latest point. Sharing stops with the job/page, completed jobs clear location data, and browser geolocation requires HTTPS (localhost is also a secure context).
+- Customer address GPS and delivery-partner availability GPS are opt-in. Availability GPS is used for nearest-partner offers, is not exposed to customers or other partners, and expires for matching after 30 minutes. A service district can be saved without GPS. Precise customer coordinates are kept out of the shipping address shown to an unaccepted partner.
+- Delivery partners explicitly start live GPS sharing after pickup; only the buyer for that order, the assigned partner and staff can see the latest point. Completed jobs clear live tracking, and browser geolocation requires HTTPS (localhost is also a secure context).
+- Buyer/dealer and seller chat is private to the participants in that order. Retail returns can be requested within seven days of delivery; the seller approves or rejects, and online refunds remain pending until provider confirmation. COD returns create a support request rather than claiming an automatic refund.
 - Photos are public; application documents are private (owner and admins).
 
 ## Not included / before going live
@@ -101,7 +103,7 @@ Built from *Part 2: Marketplace, Seller Catalog & Dealer Wholesale*. Seller list
 | Document section | Where it lives |
 |---|---|
 | 2 Seller product form (units kg, g, litre, ml, piece, pack, bundle, dozen; seller sets wholesale price and MOQ; dealer feed requires 50 kg/litres or equivalent stock) | `routes_catalog.py` create/edit, `Vendor.jsx` add and edit form |
-| 3 Photos: up to 8, cover = first photo ("Make cover"), type checked from file content, 100 to 8000 px, 5 MB, owner-linked | `routes_auth.py` uploads, `Vendor.jsx` |
+| 3 Seller product photos: up to 8, cover = first photo ("Make cover"), type checked from file content, 100 to 8000 px, 5 MB, owner-linked; dealer resale reuses the source seller photo | `routes_catalog.py`, `routes_auth.py`, `Vendor.jsx` |
 | 3 Cloudinary: server signs a short-lived upload, browser uploads directly, server verifies Cloudinary's response signature before accepting the URL | `POST /api/uploads/sign`, `POST /api/uploads/image/register`; set `CLOUDINARY_*` in `.env` |
 | 3 Orphaned images removed after retention | `POST /api/admin/maintenance/purge-orphan-images` (setting `image_retention_days`, default 30). Run it from cron. |
 | 4 Stock movement history: opening, sale, dealer bulk sale, return, adjustment, damaged | `stock_movements` collection, `GET /api/vendor/stock-movements`, "Stock history" tab |
@@ -128,9 +130,12 @@ Decisions worth knowing:
 | Credit terms: explicit limit, due date, outstanding balance | Built. Admin sets a dealer's limit; seller sets the credit period on accept (1 to 90 days) and marks payment received; the dealer sees the balance on *Credit account*; overdue orders are counted |
 | Partial receipt and short-delivery dispute | Built |
 | Delivery: attempts (counted), retries, proof or code, failed delivery | Built |
-| Delivery offer/acceptance, buyer GPS tracking and partner-estimated ETA | Built. Ready orders are available to active partners (or offered to a selected partner); the order is assigned only after acceptance. Tracking is shared only with the order's buyer and requires partner consent |
+| Delivery offer/acceptance, nearest matching, buyer GPS tracking and partner-estimated ETA | Built. Fresh consented GPS distance wins, then same service district, then least busy; assignment occurs only after acceptance. Tracking is shared only with the order's buyer and requires partner consent |
 | COD for retail and wholesale | Built. Cash is confirmed by the delivery partner at completion; COD orders are counted in paid-volume reports only after collection |
 | Return to seller after failed delivery | Built. Stock is restored and any payment goes to refund |
+| Retail customer returns within seven days, seller review and restock/refund workflow | Built. Online refunds await payment-provider confirmation; COD returns create a support ticket |
+| Private customer/dealer–seller communication for an order | Built. Only the order parties can read or send messages |
+| Customer order timeline, expected delivery date and accepted-partner details | Built. The buyer sees placed → confirmed → packed → shipped → delivered, expected date, partner name/phone and live ETA when shared |
 | Notifications (in-app, email queued) | Built in-app with editable message templates. Email/SMS sending needs a provider |
 | Refund confirmed by the payment provider | Built: a refund is a request until `refund.processed` (or the demo confirm) arrives |
 | Admin: dashboard, users, verification, moderation, order ops, audit log | Built |
@@ -175,12 +180,12 @@ Collection and endpoint names differ from the proposed contract. The mapping:
 - `PATCH /api/deliveries/:id/status` → `POST /api/delivery/jobs/<id>/update`; `GET /api/admin/overview` → `GET /api/admin/dashboard`; `PATCH /api/admin/applications/:id` → `POST /api/admin/applications/<id>/approve|reject|suspend`
 
 ## Browser and unit tests
-- Backend: `cd backend && python -m pytest` (44 tests).
+- Backend: `cd backend && python -m pytest` (53 tests).
 - Frontend unit: `cd frontend && npm test` (translation coverage and fallback).
 - Browser end-to-end test: `e2e/serve_seeded.py` (API on :5000 with seeded in-memory data) and `npm run dev` in `frontend/`, then `python e2e/browser_smoke.py` with Playwright Chromium. It checks customer/dealer product feeds, delivery offers after seller preparation and partner acceptance, GPS/ETA sharing and OTP delivery, plus every sidebar item, dealer credit, system-admin tabs, notifications and Hindi/Telugu navigation.
 
 ## Verification status of this update
 - Every backend and frontend file compiles, and the front end bundles with esbuild (all local imports resolve).
-- Backend: `cd backend && python -m pytest` passes (44 tests). If `mongomock` fails with `No module named pkg_resources`, install `setuptools<70`.
+- Backend: `cd backend && python -m pytest` passes (53 tests). If `mongomock` fails with `No module named pkg_resources`, install `setuptools<70`.
 - Frontend: `npm run build` and `npm test` pass. Browser smoke coverage includes dashboards and navigation for every role, retail checkout/delivery, live tracking, notifications, dealer credit and Hindi/Telugu navigation.
 - Cloudinary and a real payment gateway have not been tested against live accounts.

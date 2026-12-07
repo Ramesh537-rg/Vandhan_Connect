@@ -7,7 +7,7 @@ from .core import *
 from .core import DEFAULT_TEMPLATES, notify, hash_password, LANGUAGES
 from .routes_auth import public_user, check_password
 from .routes_catalog import private_product, vendor_map
-from .routes_orders import order_view, set_status, cancel_order, expire_unpaid, settle_refund, return_to_seller, credit_outstanding, least_busy_partner, _mock_only
+from .routes_orders import order_view, set_status, cancel_order, expire_unpaid, settle_refund, return_to_seller, credit_outstanding, offer_nearest_partner, _mock_only
 
 bp = Blueprint("admin", __name__, url_prefix="/api")
 ADMIN = dict(roles=STAFF)
@@ -278,26 +278,43 @@ def partners():
 def assign(oid):
     o, d = db().orders.find_one({"_id": oid}), body()
     if not o: raise ApiError(404, "not_found", "Order not found.")
-    if o["status"] not in ("ready_for_pickup", "delivery_failed") or o["delivery"]["status"] not in ("unassigned", "failed"):
+    if o["status"] not in ("ready_for_pickup", "delivery_failed") or o["delivery"]["status"] not in ("unassigned", "offered", "failed"):
         raise ApiError(409, "bad_state", "Only orders ready for pickup without an active assignment can be assigned.")
     pid = d.get("partner_id")
     if pid:
         p = db().users.find_one({"_id": pid, "role": "delivery_partner", "status": "active"})
+        if p and not is_approved(p):
+            p = None
         if not p: raise ApiError(422, "validation_error", "partner_id: choose an active delivery partner", {"partner_id": "invalid"})
-    else:  # auto-assign to the least busy active partner
-        p = least_busy_partner()
-        if not p: raise ApiError(409, "no_partner", "No active delivery partners available.")
-    dl = {"status": "offered", "partner_id": None, "offered_partner_id": p["_id"], "location": None,
-          "location_updated_at": None, "eta_at": None}
+
     if o["status"] == "delivery_failed":
-        o = set_status(o, "ready_for_pickup", "Offered to a delivery partner after failed delivery", {"delivery": dl})
+        delivery = dict(o["delivery"], status="unassigned", partner_id=None)
+        delivery.pop("offered_partner_id", None)
+        o = set_status(o, "ready_for_pickup", "Reopened for another delivery attempt", {"delivery": delivery})
     else:
-        result = db().orders.update_one({"_id": oid, "status": o["status"], "delivery.status": o["delivery"]["status"]},
+        if o["delivery"]["status"] != "unassigned":
+            delivery = dict(o["delivery"], status="unassigned", partner_id=None)
+            delivery.pop("offered_partner_id", None)
+            result = db().orders.update_one({"_id": oid, "status": o["status"],
+                                              "delivery.status": o["delivery"]["status"]},
+                                             {"$set": {"delivery": delivery, "updated_at": now()}})
+            if not result.modified_count:
+                raise ApiError(409, "conflict", "This order was just updated. Reload and try again.")
+            o = db().orders.find_one({"_id": oid})
+
+    if pid:
+        dl = dict(o["delivery"], status="offered", partner_id=None, offered_partner_id=p["_id"],
+                  declined_partner_ids=[], location=None, location_updated_at=None, eta_at=None)
+        result = db().orders.update_one({"_id": oid, "status": "ready_for_pickup", "delivery.status": "unassigned"},
                                         {"$set": {"delivery": dl, "updated_at": now()}})
         if not result.modified_count:
             raise ApiError(409, "conflict", "This order was just updated. Reload and try again.")
         audit("delivery.offer", "order", oid, after={"partner_id": p["_id"]})
-    notify(p["_id"], "delivery_assigned", order_no=o["order_no"], order_id=oid)
+        notify(p["_id"], "delivery_assigned", order_no=o["order_no"], order_id=oid)
+    else:
+        o = offer_nearest_partner(o)
+        if o["delivery"].get("status") != "offered":
+            raise ApiError(409, "no_partner", "No active delivery partners are available for this order.")
     return jsonify(order_view(db().orders.find_one({"_id": oid}), g.user))
 
 

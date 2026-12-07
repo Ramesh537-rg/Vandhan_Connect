@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { api, money, when, qs, uploadImage, uploadDocument, thumb } from '../api'
 import { useApp, useLoad, Async, Badge, useAction, Tabs, Input, Select, Timeline, Pager, Empty, Photo, useForm } from '../ui'
 import { MyOrders } from './Buyer'
+import OrderChat from './OrderChat'
 
 export default function Vendor() {
   const { user, t } = useApp()
@@ -102,12 +103,12 @@ function ListingForm({ dealer, product, done, cancel }) {
   const wholesale = v.wholesale_enabled ? { wholesale_enabled: true, wholesale_price: Number(v.wholesale_price), moq: Number(v.moq), price_tiers: textToTiers(v.tiers) } : { wholesale_enabled: false }
   const save = (e) => { e.preventDefault(); act(async () => {
     if (edit) {
-      const body = dealer ? { name: v.name, description: v.description, retail_price: Number(v.retail_price), photos }
+      const body = dealer ? { name: v.name, description: v.description, retail_price: Number(v.retail_price) }
         : { name: v.name, description: v.description, category: v.category, unit: v.unit, retail_price: Number(v.retail_price), photos,
             origin: { region: v.region, district: v.district, state: v.state, harvest_season: v.season }, ...wholesale, ...(product.status === 'draft' ? { stock: Number(v.stock) } : {}) }
       await api(`/vendor/products/${product.id}`, { method: 'PUT', body })
     } else {
-      const body = dealer ? { inventory_id: v.inventory_id, quantity: Number(v.quantity), retail_price: Number(v.retail_price), name: v.name || undefined, description: v.description, photos }
+      const body = dealer ? { inventory_id: v.inventory_id, quantity: Number(v.quantity), retail_price: Number(v.retail_price), name: v.name || undefined, description: v.description }
         : { name: v.name, description: v.description, category: v.category, unit: v.unit, retail_price: Number(v.retail_price), stock: Number(v.stock), photos,
             origin: { region: v.region, district: v.district, state: v.state, harvest_season: v.season }, ...(v.wholesale_enabled ? wholesale : {}) }
       await api('/vendor/products', { method: 'POST', body })
@@ -130,10 +131,11 @@ function ListingForm({ dealer, product, done, cancel }) {
         <Input label="State" value={v.state} onChange={on('state')} /><Input label="Harvest season" value={v.season} onChange={on('season')} /></>}
     <Input label={`Retail price (₹ per ${dealer ? 'unit' : v.unit})`} type="number" min="0.01" step="0.01" required value={v.retail_price} onChange={on('retail_price')} />
     <div className="full"><label>Description (source, quality, storage)</label><textarea rows="3" value={v.description} onChange={on('description')} /></div>
-    <div className="full"><label>Photos (JPG, PNG or WebP, at least 100 px, up to 8, 5 MB each). The first photo is the cover.</label>
+    {!dealer && <div className="full"><label>Product photos (JPG, PNG or WebP, at least 100 px, up to 8, 5 MB each). The first photo is the cover.</label>
       <input type="file" accept={IMG} disabled={photos.length >= 8} onChange={(e) => { addPhoto(e.target.files[0]); e.target.value = '' }} />
       <div className="gallery">{photos.map((u, i) => <div key={u} className="photo-edit"><img src={thumb(u, 160)} alt={`Photo ${i + 1}`} />{i === 0 && <span className="badge ok">Cover</span>}
-        <div className="row">{i > 0 && <button type="button" className="btn sm ghost" onClick={() => cover(u)}>Make cover</button>}<button type="button" className="btn sm ghost" onClick={() => drop(u)}>Remove</button></div></div>)}</div></div>
+        <div className="row">{i > 0 && <button type="button" className="btn sm ghost" onClick={() => cover(u)}>Make cover</button>}<button type="button" className="btn sm ghost" onClick={() => drop(u)}>Remove</button></div></div>)}</div></div>}
+    {dealer && photos.length > 0 && <div className="full"><label>Original seller photos</label><div className="gallery">{photos.map((u, i) => <img key={u} src={thumb(u, 160)} alt={`Original product photo ${i + 1}`} />)}</div></div>}
     {!dealer && <><div className="full"><label><input type="checkbox" style={{ width: 'auto' }} checked={v.wholesale_enabled} onChange={(e) => set({ ...v, wholesale_enabled: e.target.checked })} /> {t('Offer wholesale to approved dealers')}</label></div>
       {v.wholesale_enabled && <><Input label="Wholesale price (₹ per unit, not above retail)" type="number" min="0.01" step="0.01" required value={v.wholesale_price} onChange={on('wholesale_price')} /><Input label="Minimum order quantity" type="number" min="1" required value={v.moq} onChange={on('moq')} />
         <Input label="Volume prices (optional): quantity:price, e.g. 50:270, 100:260" full value={v.tiers} onChange={on('tiers')} />
@@ -167,11 +169,24 @@ function VendorOrders() {
   const q = useLoad(() => api('/vendor/orders' + qs({ page, type })), [page, type])
   const [act, Box] = useAction()
   const go = (id, path, body, ok) => act(async () => { await api(`/vendor/orders/${id}/${path}`, { method: 'POST', body }); q.reload() }, ok)
-  return <div className="stack"><div className="row"><select aria-label="Order type" value={type} onChange={(e) => { setPage(1); setType(e.target.value) }}><option value="">All orders</option><option value="retail">Retail</option><option value="wholesale">Wholesale</option></select></div><Box />
-    <Async q={q} empty="No orders yet.">{(d) => <>{d.items.map((o) => <div key={o.id} className="card stack">
+  return <div className="stack"><div><h2>Customer orders and chat</h2><p className="small muted">Open an order chat to read and reply to the buyer. Chats are private to the buyer and seller.</p></div>
+    <div className="row"><select aria-label="Order type" value={type} onChange={(e) => { setPage(1); setType(e.target.value) }}><option value="">All orders</option><option value="retail">Retail</option><option value="wholesale">Wholesale</option></select></div><Box />
+    <Async q={q} empty="No customer orders yet. Chats appear here with each order after a customer buys from your listings.">{(d) => <>{d.items.map((o) => <div key={o.id} className="card stack">
       <div className="row"><b className="grow">{o.order_no} <span className="small muted">· {o.type} · {when(o.created_at)}</span></b><Badge v={o.status} /><Badge v={o.payment?.status} /></div>
+      <OrderChat orderId={o.id} />
       <div>{o.items.map((i) => `${i.name} × ${i.quantity} ${i.unit} @ ${money(i.unit_price)}`).join(', ')} — <b>{money(o.total)}</b></div>
       {o.shipping && <p className="small muted">Buyer: {o.shipping.name}, {o.shipping.phone} · {o.shipping.district}</p>}
+      {o.return_request && <div className="stack">
+        <div className="row"><b className="grow">Return request</b><Badge v={o.return_request.status} /></div>
+        <p className="small">{o.return_request.reason}</p>
+        {o.return_request.photo_url && <a className="small" href={o.return_request.photo_url} target="_blank" rel="noreferrer">View buyer's photo evidence</a>}
+        {o.return_request.status === 'requested' && <div className="row">
+          <button className="btn sm" onClick={() => go(o.id, 'return', { decision: 'approve' }, 'Return approved. Coordinate return shipping with the buyer in chat.')}>Approve return</button>
+          <button className="btn sm danger" onClick={() => go(o.id, 'return', { decision: 'reject' }, 'Return request rejected.')}>Reject return</button>
+        </div>}
+        {o.return_request.status === 'approved' && <button className="btn sm" onClick={() => confirm('Confirm that you have physically received the returned goods?') && go(o.id, 'return/receive', {}, 'Return received and stock/refund workflow updated.')}>Mark returned goods received</button>}
+        {o.return_request.seller_note && <p className="small muted">Your note: {o.return_request.seller_note}</p>}
+      </div>}
       <div className="row">
         {o.payment?.status === 'credit_pending' && <><button className="btn sm" onClick={() => { const n = prompt('Credit period in days (1 to 90):', '30'); n && go(o.id, 'credit', { decision: 'accept', credit_days: Number(n) }, 'Credit terms accepted.') }}>Accept credit terms</button><button className="btn sm ghost" onClick={() => go(o.id, 'credit', { decision: 'reject' }, 'Declined.')}>Decline</button></>}
         {o.payment?.status === 'on_credit' && <button className="btn sm" onClick={() => go(o.id, 'credit-paid', {}, 'Recorded as received.')}>Mark credit payment received</button>}
@@ -179,7 +194,8 @@ function VendorOrders() {
         {o.status === 'confirmed' && <button className="btn sm" onClick={() => go(o.id, 'status', { status: 'preparing' }, 'Marked preparing.')}>Start preparing</button>}
         {o.status === 'preparing' && <button className="btn sm" onClick={() => go(o.id, 'status', { status: 'ready_for_pickup' }, 'Ready for pickup. Delivery partners can now accept it.')}>Ready for pickup</button>}
         {['confirmed', 'preparing'].includes(o.status) && <button className="btn sm danger" onClick={() => { const r = prompt('Reason for cancelling:'); r && go(o.id, 'cancel', { reason: r }, 'Order cancelled.') }}>Cancel</button>}
-        {o.status === 'ready_for_pickup' && <span className="small muted">Delivery: {o.delivery.status}</span>}</div></div>)}<Pager data={d} page={page} setPage={setPage} /></>}</Async></div>
+        {o.status === 'ready_for_pickup' && <span className="small muted">Delivery: {o.delivery.status}</span>}</div>
+    </div>)}<Pager data={d} page={page} setPage={setPage} /></>}</Async></div>
 }
 
 // ---------- dealer: wholesale browse + inventory ----------
